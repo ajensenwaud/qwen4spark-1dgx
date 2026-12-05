@@ -1,0 +1,25 @@
+From bcced7347bbb5d4b5941a95c1a0071495e28fc52 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:08:37 +1100
+Subject: [PATCH] flashnext: admit TFQ checkpoints on the Qwen4 35B build
+
+---
+ zig/src/families/flashnext/cuda_lanes_load.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index fbe352ebb..fec2ba66b 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -30,7 +30,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         std.log.err("flashnext: the Qwen4 35B CUDA build serves text on one GPU", .{});
+         return error.FlashNextQwen4SingleGpuTextOnly;
+     }
+-    if (cuda.kernels.flashnext_qwen4_35b and mode != .modelopt) {
++    if (cuda.kernels.flashnext_qwen4_35b and mode != .modelopt and mode != .tfq3) {
+         std.log.err("flashnext: the Qwen4 35B CUDA build requires a ModelOpt NVFP4 checkpoint", .{});
+         return error.UnsupportedCheckpoint;
+     }
+-- 
+2.43.0
+

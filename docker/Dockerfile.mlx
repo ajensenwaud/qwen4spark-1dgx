@@ -1,0 +1,15 @@
+# MLX converter image: mlx on the CPU and mlx-vlm, to turn the BF16 source into the MLX 8-bit group-32 checkpoint
+# that TFQ's MoE converter and the engine's Flash Next loader read. Nothing is installed on the host.
+# tiktoken and xgrammar are what Qwen4's own processor code (trust_remote_code) imports.
+#   docker build -t qwen4spark-mlx:bb22412 -f docker/Dockerfile.mlx docker
+FROM python:3.12-slim
+ARG MLX_VERSION=0.32.5
+# mlx-vlm main at the commit that added Qwen4-MoE (#2897, 3 Dec); v0.8.2 predates it.
+ARG MLX_VLM_COMMIT=bb224121e7f5a88ba727635a2f1ae7a4a9b0ccb1
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir -U pip \
+ && pip install --no-cache-dir "mlx==${MLX_VERSION}" "mlx-cpu==${MLX_VERSION}" "mlx-vlm @ https://github.com/Blaizzy/mlx-vlm/archive/${MLX_VLM_COMMIT}.tar.gz" \
+      tiktoken xgrammar \
+ && python -c "import mlx.core as mx, mlx_vlm, mlx_vlm.models.qwen4_moe; print(mx.__version__, mx.default_device())"
+WORKDIR /work
+ENTRYPOINT []

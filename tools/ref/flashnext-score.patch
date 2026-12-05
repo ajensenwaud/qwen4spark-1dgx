@@ -1,0 +1,144 @@
+From 9a742f3aec2cf2fb68656a058082aa5a5836198c Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:17:26 +1100
+Subject: [PATCH] flashnext: a teacher-forced score dump for KL against a
+ reference
+
+---
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 1dd57e4bf..8b55cbeeb 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -579,6 +579,11 @@ fn flashnextChecks(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
+     const compare_run = b.addRunArtifact(b.addExecutable(.{ .name = "flashnext-compare", .root_module = compare_check }));
+     if (embed_model != null and embed_kernels != null and prompt_ids != null) compare_run.addArgs(&.{ embed_model.?, embed_kernels.?, prompt_ids.? });
+     b.step("flashnext-compare", "Our Flash Next glue against a captured set: every prompt row's scores, perplexity, greedy replies").dependOn(&compare_run.step);
++    // installed by its own step: teacher-forced scores of every row, for a KL check against an outside reference
++    const score_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_score_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
++    score_check.addImport("cuda", cuda);
++    score_check.addImport("flashnext", flashnext);
++    b.step("flashnext-score", "Teacher-forced scores of every prompt row (argmax, lse, next token, top 64) to <ids>.score").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "flashnext-score", .root_module = score_check }), .{}).step);
+     // not installed: the native block selection against Triton's lists (capture_sparse.sh's fixtures)
+     const select_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_select_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+     select_check.addImport("cuda", cuda);
+diff --git a/zig/src/families/flashnext/cuda_score_main.zig b/zig/src/families/flashnext/cuda_score_main.zig
+new file mode 100644
+index 000000000..f58de1b36
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_score_main.zig
+@@ -0,0 +1,112 @@
++//! Teacher-forced scores of a served checkpoint, for a KL check against a reference outside the engine.
++//!
++//! For every ids file: one forward over all its rows on our own glue, and per row with a next token one record:
++//! argmax (i32), log-sum-exp (f32), the next token's score (f32), then the 64 best (id i32, score f32). Scores are
++//! the head's BF16 logits widened to f32, so a log-probability is score - lse. Written to <ids-file>.score.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const flash = @import("flashnext");
++
++const prompt = flash.prompt;
++const vocab = prompt.vocabulary;
++const rows_at_once = 256;
++const top = 64;
++
++fn score(raw: u16) f32 {
++    return @bitCast(@as(u32, raw) << 16);
++}
++
++fn readIds(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
++    defer gpa.free(text);
++    var ids: std.ArrayList(u32) = .empty;
++    errdefer ids.deinit(gpa);
++    var it = std.mem.tokenizeAny(u8, text, ", \t\r\n");
++    while (it.next()) |part| try ids.append(gpa, try std.fmt.parseInt(u32, part, 10));
++    return ids.toOwnedSlice(gpa);
++}
++
++fn put(out: *std.ArrayList(u8), gpa: std.mem.Allocator, comptime T: type, v: T) !void {
++    var b: [4]u8 = undefined;
++    std.mem.writeInt(u32, &b, @bitCast(v), .little);
++    try out.appendSlice(gpa, &b);
++}
++
++fn record(out: *std.ArrayList(u8), gpa: std.mem.Allocator, row: []const u16, next: u32) !void {
++    var ids: [top]u32 = @splat(0);
++    var vals: [top]f32 = @splat(-std.math.inf(f32));
++    var low: usize = 0;
++    var best: u32 = 0;
++    var max = -std.math.inf(f32);
++    for (row, 0..) |raw, i| {
++        const v = score(raw);
++        if (v > max) {
++            max = v;
++            best = @intCast(i);
++        }
++        if (v > vals[low]) {
++            vals[low] = v;
++            ids[low] = @intCast(i);
++            for (vals, 0..) |x, j| if (x < vals[low]) {
++                low = j;
++            };
++        }
++    }
++    var sum: f64 = 0;
++    for (row) |raw| sum += @exp(@as(f64, score(raw) - max));
++    try put(out, gpa, i32, @intCast(best));
++    try put(out, gpa, f32, max + @as(f32, @floatCast(@log(sum))));
++    try put(out, gpa, f32, score(row[next]));
++    for (ids, vals) |id, v| {
++        try put(out, gpa, i32, @intCast(id));
++        try put(out, gpa, f32, v);
++    }
++}
++
++pub fn main(init: std.process.Init) !u8 {
++    try flash.env_validate.startup();
++    const gpa = init.gpa;
++    const io = init.io;
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 3) {
++        std.debug.print("usage: flashnext-score <model-dir> <ids-file>...\n", .{});
++        return 2;
++    }
++    var driver = try cuda.Driver.open();
++    defer driver.close();
++    var ctx = try cuda.Context.init(&driver, 0);
++    defer ctx.deinit();
++    var glue = try flash.Glue.load(&driver);
++    defer glue.deinit();
++    var stream = try cuda.Stream.init(&driver, true);
++    defer stream.deinit();
++    const own: flash.Tri = .{ .own = &glue, .s = stream };
++    var e = try prompt.Engine.init(gpa, io, &driver, &stream, args[1]);
++    defer e.deinit();
++    var dev = try cuda.DeviceBuffer.alloc(&driver, rows_at_once * vocab * 2);
++    defer dev.free();
++    const host = try gpa.alloc(u16, rows_at_once * vocab);
++    defer gpa.free(host);
++    for (args[2..]) |path| {
++        const ids = try readIds(gpa, io, path);
++        defer gpa.free(ids);
++        var seq = try e.newSeq(ids.len + 1);
++        defer seq.deinit(gpa);
++        var out: std.ArrayList(u8) = .empty;
++        defer out.deinit(gpa);
++        var at: usize = 0;
++        while (at < ids.len) {
++            const m = @min(rows_at_once, ids.len - at);
++            try e.forward(flash.Tri, own, &seq, ids[at..][0..m], .{ .logits = .all, .logits_out = dev.ptr });
++            try stream.synchronize();
++            try dev.download(0, std.mem.sliceAsBytes(host[0 .. m * vocab]));
++            for (0..m) |r| if (at + r + 1 < ids.len) try record(&out, gpa, host[r * vocab ..][0..vocab], ids[at + r + 1]);
++            at += m;
++        }
++        var name: [512]u8 = undefined;
++        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.score", .{path}), .data = out.items });
++        std.debug.print("scored {s}: {d} rows\n", .{ path, ids.len - 1 });
++    }
++    return 0;
++}
+
+-- 
+2.43.0

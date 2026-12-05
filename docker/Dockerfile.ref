@@ -1,0 +1,11 @@
+# Reference image: transformers' own Qwen4-MoE forward in BF16 on the GPU, for teacher logits. Built on the engine's
+# base (NVIDIA PyTorch 26.07). Nothing is installed on the host.
+#   docker build -t qwen4spark-ref:5.26.0 --build-arg BASE_IMAGE=<scripts/config.sh BASE_IMAGE> -f docker/Dockerfile.ref docker
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG TRANSFORMERS_VERSION=5.26.0
+RUN pip install --no-cache-dir "transformers==${TRANSFORMERS_VERSION}" pyarrow \
+ && python -c "import torch, transformers; from transformers import Qwen4MoeForConditionalGeneration; print(torch.__version__, transformers.__version__)"
+ENV TRITON_CACHE_DIR=/tmp/triton TORCH_EXTENSIONS_DIR=/tmp/torch_ext HF_HUB_OFFLINE=1
+WORKDIR /work
+ENTRYPOINT []
