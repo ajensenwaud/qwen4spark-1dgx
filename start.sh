@@ -66,10 +66,11 @@ log "starting ($SHAPE: $PARALLEL x $CONTEXT tokens, drafter $DRAFTER at depth $D
 # shellcheck disable=SC2046
 $(serve_cmd) >/dev/null || { rm -f "$HOME/$GPU_LOCK"; die "did not start: ./stop.sh"; }
 log "loading: docker logs -f $CONTAINER"
+probe=$([[ "$HOST" == 0.0.0.0 ]] && echo 127.0.0.1 || echo "$HOST")   # where the server listens
 for _ in $(seq 1 360); do
-  if curl -fsS "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+  if curl -fsS "http://$probe:$PORT/v1/models" >/dev/null 2>&1; then
     log "warming up"
-    curl -fsS -m 900 "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+    curl -fsS -m 900 "http://$probe:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
       -d "{\"model\":\"$SERVED_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"max_tokens\":16,\"temperature\":0}" \
       -o /dev/null || die "warm-up request failed: docker logs $CONTAINER"
     log "serving $SERVED_NAME at http://$(hostname):$PORT/v1 ($PARALLEL x $CONTEXT tokens)"
