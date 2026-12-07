@@ -1,14 +1,14 @@
 # Qwen4Spark: Qwen4-35B-A3B on one DGX Spark (GB10) with TensorFold
 
-Alibaba's Qwen4-35B-A3B (35B parameters, 3B active, mixture of experts) served on a single DGX Spark from our own
-TFQ pack, on TensorFold's Flash Next CUDA path with the model's built-in MTP drafter.
+Alibaba's Qwen4-35B-A3B (35B parameters, 3B active, MoE) served on a single DGX Spark from our own
+TFQ5 pack, on TensorFold's Flash Next CUDA path with Qwen4's built-in MTP drafter
 
-Key settings: ~4.5 bpw experts with 4-bit dense layers, 1M context window, drafter on.
+Highlights: ~4.5 bpw experts, 4-bit dense layers, 1M context window, MTP drafter on by default. Flash2 drafter available as an option. TensorFold as the inference engine. 
 
 ## Running it
 
 What you need: one GB10 DGX Spark with Docker and the NVIDIA runtime, and about 210 GB of free disk to build the
-pack (47 GB once built; the intermediate copies can go afterwards).
+pack (47 GB once built).
 
 Port: 8888 (API).
 
@@ -50,7 +50,7 @@ on the same engine. GSM8K is measured on build `180db2c`, MMLU-Pro and HumanEval
 | MMLU-Pro (500) | 75.4 % | 75.8 % |
 | HumanEval (164) | 91.5 % | 92.7 % |
 
-No difference is statistically significant. Perplexity against the bf16 model: +3.6 % on wikitext, +2.2 % on code.
+Perplexity against the bf16 model: +3.6 % on wikitext, +2.2 % on code.
 
 ## Speed
 
@@ -74,9 +74,6 @@ Eight conversations at 128K each (`SHAPE=agents`), short prompts, total tok/s at
 | 1 | 97.9 / 91.8 | 49.5 / 49.5 |
 | 4 | 164.2 / 150.3 | 122.3 / 122.9 |
 | 8 | 234.0 / 203.4 | 193.2 / 173.4 |
-
-A cold 1M-token prompt takes about 35 minutes to read (128K: about 4 minutes); follow-up turns resume from the
-prompt cache. Performance varies for cold long prompts.
 
 ## Credits and licence
 
