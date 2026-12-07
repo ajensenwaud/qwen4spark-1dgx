@@ -1,9 +1,9 @@
 # Qwen4Spark: Qwen4-35B-A3B on one DGX Spark (GB10) with TensorFold
 
 Alibaba's Qwen4-35B-A3B (35B parameters, 3B active, MoE) served on a single DGX Spark from our own
-TFQ5 pack, on TensorFold's Flash Next CUDA path with Qwen4's built-in MTP drafter
+TFQ5 pack, on TensorFold's Flash Next CUDA path with Qwen4's built-in MTP drafter.
 
-Highlights: ~4.5 bpw experts, 4-bit dense layers, 1M context window, MTP drafter on by default. Flash2 drafter available as an option. TensorFold as the inference engine. 
+Highlights: ~4.5 bpw experts, 4-bit dense layers, 1M context window, MTP drafter on by default. DFlash2 drafter available as an option. TensorFold as the inference engine. 
 
 ## Running it
 
