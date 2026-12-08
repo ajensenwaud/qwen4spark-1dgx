@@ -1,0 +1,144 @@
+From 25095cb83c10d45fec13625a5ea38a677b473a1d Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:02:45 +1100
+Subject: [PATCH 36/42] flashnext cuda: shared passes write no DFlash2 taps
+ under the head
+
+With TF_DRAFT_FALLBACK on and a width of one stream, the MTP head drafts
+every round more than one stream shares, yet those passes still wrote
+DFlash2's five taps for each lane. At 8 streams that put a verify at
+66.0 ms against 64.4 with the head alone. Shared passes now skip them
+(65.2 ms). A stream whose last window went untapped drafts with the head
+until a tapped one, and the drafter takes up from there.
+TF_DRAFT_SHARED_TAPS=1 keeps the old taps. Tokens are unchanged.
+---
+ .../families/flashnext/cuda_batch_taps.zig    |  3 ++
+ zig/src/families/flashnext/cuda_dflash.zig    | 28 +++++++++++++++----
+ .../families/flashnext/cuda_lanes_taps.zig    |  1 +
+ 3 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_taps.zig b/zig/src/families/flashnext/cuda_batch_taps.zig
+index 7f4a22abe..e16b7591e 100644
+--- a/zig/src/families/flashnext/cuda_batch_taps.zig
++++ b/zig/src/families/flashnext/cuda_batch_taps.zig
+@@ -21,6 +21,8 @@ pub const Plan = struct {
+ };
+ 
+ pub var plan: Plan = .{};
++/// Shared passes write no taps: set while the MTP head drafts every round of more than one stream.
++pub var lone_only = false;
+ 
+ const Ring = struct { gen: u64, ptr: u64 };
+ var rings: [64]Ring = undefined;
+@@ -67,6 +69,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             const mode: usize = if (mixed) 2 else @intFromEnum(plan.mode);
+             const row = ss * wt.dims * 2;
+             const width = plan.n * wt.dims;
++            if (pass.lanes.len > 1 and lone_only) return;
+             if (pass.lanes.len > 0) {
+                 var row0: usize = 0;
+                 for (pass.lanes, 0..) |l, i| {
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 48bb9bbed..46d2bb89e 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -26,11 +26,17 @@ const tool_open: u32 = 248058;
+ 
+ /// Whether the drafter was opened with the head in play (cuda_lanes_taps.zig's priceWindows reads it).
+ var with_head = false;
++/// Whether only lone passes write taps: with the head drafting every shared round, their rows go untapped.
++var lone_taps = false;
+ 
+ pub fn headInPlay() bool {
+     return with_head;
+ }
+ 
++pub fn loneTaps() bool {
++    return lone_taps;
++}
++
+ /// A stream's sides: who drafted the window it keeps next, and what each side has kept a round lately.
+ const Lane = struct {
+     used: Side = .none,
+@@ -40,6 +46,7 @@ const Lane = struct {
+     behind: ?u64 = null, // the first kept row the drafter has not absorbed: head rounds leave them in the ring
+     gain: [2]f32 = .{ 2.2, 1.4 }, // drafts kept a round, drafter then head, a moving mean
+     turns: u32 = 0,
++    stale: bool = false, // the last window went untapped (a shared pass): the head drafts until a tapped one
+     tool: bool = false, // the reply opened a tool call: the head drafts the rest of it
+     seen: usize = 0, // reply tokens already looked at for one
+ };
+@@ -202,6 +209,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             fb: Fallback = .{},
+             sides: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
+             turn: u64 = 0,
++            last_width: usize = 0, // the last round's streams
+             open: usize = 0, // streams the drafter holds: one alone never needs the head fed
+             reqs: std.ArrayList(be.DraftRequest) = .empty,
+             abs: std.ArrayList(lanes.drafter.Absorb) = .empty,
+@@ -276,10 +284,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 h.reqs.clearRetainingCapacity();
+                 h.abs.clearRetainingCapacity();
+                 h.hs.clearRetainingCapacity();
+-                for (absorbs) |it| {
+-                    const st = try h.side(it.stream);
+-                    if (!it.prompt and it.rows == null) Fallback.score(st, it.features.rows -| 1);
+-                }
+                 // the round's streams: one with a copy ahead holds nothing, yet a lone drafter round would make it wait
+                 var width = holds.len;
+                 for (absorbs, 0..) |it, i| {
+@@ -288,10 +292,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     for (absorbs[0..i]) |b| seen = seen or b.stream == it.stream;
+                     width += @intFromBool(!seen);
+                 }
++                // the windows this round absorbs were verified with the last round's streams: shared, untapped
++                const untapped = lone_taps and h.last_width > h.fb.width;
++                h.last_width = width;
++                for (absorbs) |it| {
++                    const st = try h.side(it.stream);
++                    if (!it.prompt and it.rows == null) Fallback.score(st, it.features.rows -| 1);
++                    if (!it.prompt) st.stale = untapped;
++                }
+                 for (holds) |it| {
+                     const st = try h.side(it.stream);
+                     if (!st.tool) st.tool = Fallback.tool(st, it);
+-                    const head = it.lanes == null and (st.tool or h.fb.head(st, width));
++                    const head = it.lanes == null and (st.tool or st.stale or h.fb.head(st, width));
+                     st.used = if (head) .head else .drafter;
+                     st.asked = if (head) 0 else it.depth;
+                     h.fb.rounds[@intFromBool(head)] += 1;
+@@ -314,6 +326,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                         r.rows = prefix[0..n];
+                         try h.reqs.append(h.gpa, r);
+                     }
++                    if (untapped and !it.prompt) {
++                        // no taps for these rows: the drafter takes up again from the next tapped window
++                        st.behind = null;
++                        continue;
++                    }
+                     if (!it.prompt and it.rows == null and st.used != .drafter and st.prev != .drafter) {
+                         if (st.behind == null) st.behind = it.start;
+                         continue;
+@@ -400,6 +417,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             held.* = .{ .gpa = gpa, .host = host, .draft = drafter, .target = target, .fb = Fallback.read() };
+             if (target.vtable.tree == null) held.fb.mode = 0;
+             with_head = held.fb.mode != 0;
++            lone_taps = with_head and held.fb.width == 1 and Fallback.env("TF_DRAFT_SHARED_TAPS", 0) == 0;
+             if (held.fb.mode != 0) std.log.info("flashnext: DFlash2 or the MTP head each round (TF_DRAFT_FALLBACK={d}): the head past {d} streams and for tool calls", .{ held.fb.mode, held.fb.width });
+             std.log.info("flashnext: DFlash2 drafter, block {d}, {s} block attention, a hold level {d:.2} ms", .{ drafter.c.block, if (drafter.c.causal) "causal" else "whole", drafter.step_ms });
+             held.inner = drafter.drafter();
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+index 065af129e..e37ae6892 100644
+--- a/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -115,6 +115,7 @@ pub fn openDrafter(comptime S: flashnext_geom.Shape, comptime Cuda: type) fn (st
+             if (own.ranks != null or own.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
+             const opened = try @import("cuda_dflash.zig").NS(S).open(gpa, io, own.engine, own.stream, &own.glue, ringRows(own.engine.chunk), dir, bits, own.backend());
+             errdefer opened.close(opened.ctx);
++            taps.lone_only = @import("cuda_dflash.zig").loneTaps();
+             // the depth rule prices a window by its rows: one row and eight timed here, the rest on their line
+             const one = try windowMs(own, io, 1);
+             const eight = try windowMs(own, io, 8);
+-- 
+2.53.0
+

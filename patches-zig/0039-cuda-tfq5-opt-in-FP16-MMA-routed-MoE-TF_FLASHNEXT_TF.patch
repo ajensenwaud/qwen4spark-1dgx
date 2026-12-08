@@ -1,0 +1,512 @@
+From 1b4dc9fd38d133f23f7313d47deab1c02253e202 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:34:09 +1100
+Subject: [PATCH 39/42] cuda tfq5: opt-in FP16 MMA routed MoE
+ (TF_FLASHNEXT_TFQ5_MMA)
+
+TF_FLASHNEXT_TFQ5_MMA=1 runs every TFQ5 routed MoE pass on m16n8k16
+tensor cores over router items of 64 pairs: inputs rotated and rounded
+to FP16, each 128x128 block decoded once into B fragments, FP32 sums
+scaled per block, then the grouped finish. Every pass takes it, so a
+row's bits do not depend on its pass's width. Default off; the default
+paths keep their bytes. The disk key carries the setting.
+---
+ docs/environment-names.md                     |   1 +
+ zig/kernels/cuda/tfq5.cu                      |   1 +
+ zig/kernels/cuda/tfq5_moe_mma.cuh             | 232 ++++++++++++++++++
+ zig/src/cuda/tfq5_moe_prompt.zig              |  23 +-
+ .../families/flashnext/cuda_batch_kernels.zig |   2 +
+ zig/src/families/flashnext/cuda_disk.zig      |   4 +-
+ .../families/flashnext/cuda_moe_native.zig    |   6 +-
+ zig/src/native/cuda_disk_policy_test.zig      |   9 +-
+ zig/src/platform/environment.zig              |   1 +
+ .../platform/environment_flashnext_test.zig   |   4 +-
+ zig/tests/fixtures/gradient-serving.tsv       |   2 +-
+ 11 files changed, 270 insertions(+), 15 deletions(-)
+ create mode 100644 zig/kernels/cuda/tfq5_moe_mma.cuh
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3488650e5..d80e78c47 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -614,6 +614,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_FLASHNEXT_TABLE_WARM` | release, tool, test | other |
+ | `TF_FLASHNEXT_TEMPERATURE` | release, tool, test | other |
+ | `TF_FLASHNEXT_TFQ3_MMA` | release, tool, test | other |
++| `TF_FLASHNEXT_TFQ5_MMA` | release, tool, test | other |
+ | `TF_FLASHNEXT_TOP_K` | release, tool, test | other |
+ | `TF_FLASHNEXT_TOP_P` | release, tool, test | other |
+ | `TF_FLASHNEXT_TP` | release, tool, test | loads |
+diff --git a/zig/kernels/cuda/tfq5.cu b/zig/kernels/cuda/tfq5.cu
+index f69150847..9d9f0b4b4 100644
+--- a/zig/kernels/cuda/tfq5.cu
++++ b/zig/kernels/cuda/tfq5.cu
+@@ -3,6 +3,7 @@
+ #include "tfq5_moe.cuh"
+ #include "tfq5_moe_grouped.cuh"
+ #include "tfq5_moe_shared.cuh"
++#include "tfq5_moe_mma.cuh"
+ 
+ // Batched input su * FWHT-128 -> fp16 x_rot for prefill GEMM.
+ extern "C" __global__ __launch_bounds__(32) void tf_tfq5_fwht_x(
+diff --git a/zig/kernels/cuda/tfq5_moe_mma.cuh b/zig/kernels/cuda/tfq5_moe_mma.cuh
+new file mode 100644
+index 000000000..0b97ca70e
+--- /dev/null
++++ b/zig/kernels/cuda/tfq5_moe_mma.cuh
+@@ -0,0 +1,232 @@
++// Opt-in TFQ5 routed MoE on FP16 tensor cores (TF_FLASHNEXT_TFQ5_MMA): router items of 64 pairs, FP32 sums.
++#pragma once
++#include "tfq5_moe_grouped.cuh"
++
++constexpr uint32_t kTfq5mRows = 64;
++
++// An item's pairs (up to 64, slots past top_k dropped) into s_row / s_slot / s_out; nb = 0: nothing to do.
++__device__ __forceinline__ uint32_t tfq5m_item(
++    const int32_t* __restrict__ items, const int32_t* __restrict__ counts, const int32_t* __restrict__ members,
++    uint32_t experts, uint32_t pick_stride, uint32_t top_k, uint32_t out_slot_stride,
++    uint32_t* s_row, uint32_t* s_slot, uint32_t* s_out, uint32_t* s_nb, int32_t& eid
++) {
++    uint32_t it = blockIdx.y;
++    eid = -1;
++    if (static_cast<int32_t>(it) >= __ldg(counts)) return 0u;
++    eid = __ldg(items + 3u * it);
++    uint32_t first = static_cast<uint32_t>(__ldg(items + 3u * it + 1u));
++    uint32_t raw = min(static_cast<uint32_t>(__ldg(items + 3u * it + 2u)), kTfq5mRows);
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts || raw == 0u) return 0u;
++    uint32_t tid = threadIdx.x;
++    if (tid < 32u) {
++        uint32_t at = 0u;
++        for (uint32_t h = 0u; h < kTfq5mRows / 32u; ++h) {
++            uint32_t i = h * 32u + tid;
++            uint32_t pair = i < raw ? static_cast<uint32_t>(__ldg(members + first + i)) : 0u;
++            uint32_t row = pair / pick_stride, s = pair - row * pick_stride;
++            bool ok = i < raw && s < top_k;
++            uint32_t mask = __ballot_sync(0xFFFFFFFFu, ok), pos = at + __popc(mask & ((1u << tid) - 1u));
++            if (ok) {
++                s_row[pos] = row;
++                s_slot[pos] = row * top_k + s;
++                s_out[pos] = row * out_slot_stride + s;
++            }
++            at += __popc(mask);
++        }
++        if (tid == 0u) *s_nb = at;
++    }
++    __syncthreads();
++    return *s_nb;
++}
++
++// su * x -> FWHT-128 for an input block of the item's rows, rounded to fp16 into s_a[r][136]; rows past nb zero.
++__device__ __forceinline__ void tfq5m_rotate(
++    const void* __restrict__ x, uint64_t ldx, const uint32_t* s_row, uint32_t nb, uint32_t col0,
++    const uint16_t* __restrict__ su_sv, uint32_t su_off, bool has_su, uint32_t in_f32, __half* s_a,
++    uint32_t warp, uint32_t lane
++) {
++    uint32_t col = col0 + lane * 4u;
++    for (uint32_t r = warp; r < kTfq5mRows; r += 8u) {
++        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        if (r < nb) {
++            v = tfq5_load4_x(x, static_cast<uint64_t>(s_row[r]) * ldx + col, in_f32);
++            v = tfq5m_mul_su(v, su_sv, su_off, col, has_su);
++            tfq5_fwht128_simd4(v, lane);
++        }
++        __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
++        __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
++        *reinterpret_cast<uint2*>(s_a + r * 136u + lane * 4u) =
++            make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
++    }
++}
++
++// One 128x128 block decoded once into fp16 B fragments, 64 rows x 16 outputs a warp on m16n8k16, then the scale.
++template <uint32_t RATE_X2>
++__device__ __forceinline__ void tfq5m_block(
++    const uint32_t* __restrict__ blk_w, float fsc, const uint16_t* __restrict__ s_lut, const __half* s_a,
++    uint32_t warp, uint32_t lane, float (&acc)[4][8]
++) {
++    constexpr uint32_t tw = 4u * RATE_X2;
++    uint32_t g = lane >> 2, t2 = (lane & 3u) << 1;
++    float blk[4][8];
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        #pragma unroll
++        for (uint32_t i = 0u; i < 8u; ++i) blk[ms][i] = 0.0f;
++    }
++    #pragma unroll
++    for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
++        uint16_t w[8];
++        tfq5_decode_f16<RATE_X2>(blk_w + (8u * tc8 + warp) * tw, lane, s_lut, w);
++        uint32_t b_lo[2] = {static_cast<uint32_t>(w[0]) | (static_cast<uint32_t>(w[1]) << 16),
++                            static_cast<uint32_t>(w[2]) | (static_cast<uint32_t>(w[3]) << 16)};
++        uint32_t b_hi[2] = {static_cast<uint32_t>(w[4]) | (static_cast<uint32_t>(w[5]) << 16),
++                            static_cast<uint32_t>(w[6]) | (static_cast<uint32_t>(w[7]) << 16)};
++        #pragma unroll
++        for (uint32_t ms = 0u; ms < 4u; ++ms) {
++            const __half* a0p = s_a + (ms * 16u + g) * 136u + tc8 * 16u + t2;
++            const __half* a1p = a0p + 8u * 136u;
++            uint32_t a[4] = {*reinterpret_cast<const uint32_t*>(a0p), *reinterpret_cast<const uint32_t*>(a1p),
++                             *reinterpret_cast<const uint32_t*>(a0p + 8u),
++                             *reinterpret_cast<const uint32_t*>(a1p + 8u)};
++            float d0[4] = {blk[ms][0], blk[ms][1], blk[ms][2], blk[ms][3]};
++            float d1[4] = {blk[ms][4], blk[ms][5], blk[ms][6], blk[ms][7]};
++            qmm_frag::mma_f16_v(d0, a, b_lo);
++            qmm_frag::mma_f16_v(d1, a, b_hi);
++            blk[ms][0] = d0[0]; blk[ms][1] = d0[1]; blk[ms][2] = d0[2]; blk[ms][3] = d0[3];
++            blk[ms][4] = d1[0]; blk[ms][5] = d1[1]; blk[ms][6] = d1[2]; blk[ms][7] = d1[3];
++        }
++    }
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        #pragma unroll
++        for (uint32_t i = 0u; i < 8u; ++i) acc[ms][i] = fmaf(blk[ms][i], fsc, acc[ms][i]);
++    }
++}
++
++__device__ __forceinline__ void tfq5m_block_dispatch(
++    uint32_t rate_x2, const uint32_t* __restrict__ row_w, uint32_t bc, float fsc, const uint16_t* __restrict__ s_lut,
++    const __half* s_a, uint32_t warp, uint32_t lane, float (&acc)[4][8]
++) {
++    const uint32_t* blk_w = row_w + static_cast<uint64_t>(bc) * (256ull * rate_x2);
++    switch (rate_x2) {
++        case 3u:  tfq5m_block<3>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 4u:  tfq5m_block<4>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 5u:  tfq5m_block<5>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 6u:  tfq5m_block<6>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 7u:  tfq5m_block<7>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 8u:  tfq5m_block<8>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 9u:  tfq5m_block<9>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        case 10u: tfq5m_block<10>(blk_w, fsc, s_lut, s_a, warp, lane, acc); break;
++        default: break;
++    }
++}
++
++struct Tfq5mSmem {
++    alignas(16) uint16_t lut[2048];
++    alignas(16) union {
++        __half a[2][kTfq5mRows * 136];
++        float out[kTfq5mRows * 128];
++    } u;
++    uint32_t row[kTfq5mRows], slot[kTfq5mRows], out_row[kTfq5mRows], nb;
++};
++
++// The item's sums over every input block, the next block rotated into the other A buffer meanwhile, into sm.u.out.
++__device__ __forceinline__ void tfq5m_span(
++    Tfq5mSmem& sm, const void* __restrict__ x, uint64_t ldx, uint32_t nb, uint32_t nbc,
++    const uint16_t* __restrict__ su_sv, uint32_t su_off, bool has_su, uint32_t in_f32, uint32_t rate_x2,
++    const uint32_t* __restrict__ row_w, const uint16_t* __restrict__ row_sc, uint32_t warp, uint32_t lane
++) {
++    float acc[4][8];
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        #pragma unroll
++        for (uint32_t i = 0u; i < 8u; ++i) acc[ms][i] = 0.0f;
++    }
++    tfq5m_rotate(x, ldx, sm.row, nb, 0u, su_sv, su_off, has_su, in_f32, sm.u.a[0], warp, lane);
++    __syncthreads();
++    for (uint32_t bc = 0u; bc < nbc; ++bc) {
++        if (bc + 1u < nbc) {
++            tfq5m_rotate(x, ldx, sm.row, nb, (bc + 1u) * 128u, su_sv, su_off, has_su, in_f32, sm.u.a[(bc + 1u) & 1u],
++                         warp, lane);
++        }
++        float fsc = __half2float(*reinterpret_cast<const __half*>(&row_sc[bc]));
++        tfq5m_block_dispatch(rate_x2, row_w, bc, fsc, sm.lut, sm.u.a[bc & 1u], warp, lane, acc);
++        __syncthreads();
++    }
++    uint32_t g = lane >> 2, t2 = (lane & 3u) << 1, c0 = warp * 16u + t2;
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        uint32_t r0 = ms * 16u + g;
++        *reinterpret_cast<float2*>(sm.u.out + r0 * 128u + c0) = make_float2(acc[ms][0], acc[ms][1]);
++        *reinterpret_cast<float2*>(sm.u.out + (r0 + 8u) * 128u + c0) = make_float2(acc[ms][2], acc[ms][3]);
++        *reinterpret_cast<float2*>(sm.u.out + r0 * 128u + c0 + 8u) = make_float2(acc[ms][4], acc[ms][5]);
++        *reinterpret_cast<float2*>(sm.u.out + (r0 + 8u) * 128u + c0 + 8u) = make_float2(acc[ms][6], acc[ms][7]);
++    }
++    __syncthreads();
++}
++
++// Tensor-core gate or up (x = 2 * out block + projection) into sums[slot][projection][inter] for the grouped finish.
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_mma(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
++    const int32_t* __restrict__ items, const int32_t* __restrict__ counts, const int32_t* __restrict__ members,
++    float* __restrict__ sums, uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t x_stride, uint32_t flags
++) {
++    __shared__ Tfq5mSmem sm;
++    int32_t eid;
++    uint32_t nb = tfq5m_item(items, counts, members, experts, pick_stride, top_k, 0u, sm.row, sm.slot, sm.out_row,
++                             &sm.nb, eid);
++    if (nb == 0u) return;
++    uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
++    uint32_t br = blockIdx.x >> 1, up = blockIdx.x & 1u;
++    reinterpret_cast<uint4*>(sm.lut)[tid] = __ldg(&reinterpret_cast<const uint4*>(lut_f16)[tid]);
++    Tfq5ExpertMeta em = metas[eid];
++    uint32_t nbc = dims >> 7, rate = up ? em.up_rate_x2 : em.gate_rate_x2;
++    const uint32_t* row_w =
++        words + (up ? em.up_word_off : em.gate_word_off) + static_cast<uint64_t>(br) * nbc * (256ull * rate);
++    const uint16_t* row_sc = scales + (up ? em.up_sc_off : em.gate_sc_off) + static_cast<uint64_t>(br) * nbc;
++    tfq5m_span(sm, x, x_stride, nb, nbc, su_sv, up ? em.up_su_off : em.gate_su_off, (em.flags & (up ? 4u : 1u)) != 0u,
++               flags & 1u, rate, row_w, row_sc, warp, lane);
++    for (uint32_t i = tid; i < nb * 32u; i += 256u) {
++        uint32_t r = i >> 5, c = (i & 31u) * 4u;
++        float* dst = sums + (static_cast<uint64_t>(sm.slot[r]) * 2u + up) * inter + br * 128u + c;
++        *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(sm.u.out + r * 128u + c);
++    }
++}
++
++// Tensor-core down: each pair's activations act[slot][inter] -> sums -> inv-FWHT -> sv -> ey[row, slot, dims].
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down_mma(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const float* __restrict__ act,
++    const int32_t* __restrict__ items, const int32_t* __restrict__ counts, const int32_t* __restrict__ members,
++    void* __restrict__ ey, uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t out_slot_stride, uint32_t flags
++) {
++    __shared__ Tfq5mSmem sm;
++    int32_t eid;
++    uint32_t nb = tfq5m_item(items, counts, members, experts, pick_stride, top_k, out_slot_stride, sm.row, sm.slot,
++                             sm.out_row, &sm.nb, eid);
++    if (nb == 0u) return;
++    uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, br = blockIdx.x;
++    reinterpret_cast<uint4*>(sm.lut)[tid] = __ldg(&reinterpret_cast<const uint4*>(lut_f16)[tid]);
++    Tfq5ExpertMeta em = metas[eid];
++    uint32_t nbc = inter >> 7;
++    const uint32_t* row_w = words + em.down_word_off + static_cast<uint64_t>(br) * nbc * (256ull * em.down_rate_x2);
++    const uint16_t* row_sc = scales + em.down_sc_off + static_cast<uint64_t>(br) * nbc;
++    for (uint32_t r = tid; r < nb; r += 256u) sm.row[r] = sm.slot[r];
++    __syncthreads();
++    tfq5m_span(sm, act, inter, nb, nbc, su_sv, em.down_su_off, (em.flags & 16u) != 0u, 1u, em.down_rate_x2, row_w,
++               row_sc, warp, lane);
++    uint32_t col = br * 128u + lane * 4u, out_f32 = (flags >> 1) & 1u;
++    bool has_sv = (em.flags & 32u) != 0u;
++    for (uint32_t r = warp; r < nb; r += 8u) {
++        float4 vy = *reinterpret_cast<const float4*>(sm.u.out + r * 128u + lane * 4u);
++        tfq5_fwht128_simd4(vy, lane);
++        vy = tfq5m_mul_su(vy, su_sv, em.down_sv_off, col, has_sv);
++        tfq5_store4_y(ey, static_cast<uint64_t>(sm.out_row[r]) * dims + col, vy, out_f32);
++    }
++}
+diff --git a/zig/src/cuda/tfq5_moe_prompt.zig b/zig/src/cuda/tfq5_moe_prompt.zig
+index aedcacc00..fae4da177 100644
+--- a/zig/src/cuda/tfq5_moe_prompt.zig
++++ b/zig/src/cuda/tfq5_moe_prompt.zig
+@@ -11,8 +11,9 @@ const Module = module.Module;
+ const Function = module.Function;
+ const Stream = stream_.Stream;
+ 
+-/// Pairs an item: the kernels' kTfq5gRows.
++/// Pairs an item: the grouped kernels' kTfq5gRows, and the opt-in MMA kernels' kTfq5mRows.
+ pub const tile: usize = 16;
++pub const mma_tile: usize = 64;
+ /// Passes above this many rows take the grouped kernels; narrower ones keep the per-pair kernels.
+ pub const max_pair_rows: usize = 64;
+ 
+@@ -35,6 +36,8 @@ pub const Grouped = struct {
+     gu: Function,
+     finish: Function,
+     down: Function,
++    gu_mma: Function,
++    down_mma: Function,
+ 
+     /// The grouped kernels from the loaded TFQ5 module (kernels.tfq5).
+     pub fn init(mod: Module) !Grouped {
+@@ -42,6 +45,8 @@ pub const Grouped = struct {
+             .gu = try mod.function("tf_tfq5_moe_gu_grouped"),
+             .finish = try mod.function("tf_tfq5_moe_finish_grouped"),
+             .down = try mod.function("tf_tfq5_moe_down_grouped"),
++            .gu_mma = try mod.function("tf_tfq5_moe_gu_mma"),
++            .down_mma = try mod.function("tf_tfq5_moe_down_mma"),
+         };
+     }
+ };
+@@ -62,6 +67,8 @@ pub const Pass = struct {
+     param1: f32 = 0,
+     in_f32: bool,
+     out_f32: bool,
++    /// The opt-in FP16 MMA kernels (TF_FLASHNEXT_TFQ5_MMA): not bit-exact with the per-pair kernels.
++    mma: bool = false,
+ };
+ 
+ /// Runs `p` in row chunks that fit `scratch`: plan by expert, gate/up sums, finish, down.
+@@ -82,13 +89,16 @@ pub fn launch(g: Grouped, router: grouped.Router, plan: grouped.Plan, s: Stream,
+         const ey = p.ey + done * @as(usize, p.out_slot_stride) * l.dims * out_elem;
+         const pairs = take * p.pick_stride;
+         const act = scratch + cap * p.top_k * 2 * @as(usize, l.inter) * 4;
+-        try router.route(s, picks, pairs, l.experts, tile, plan);
+-        const items: u32 = @intCast(grouped.maxItems(pairs, l.experts, tile));
++        const t = if (p.mma) mma_tile else tile;
++        try router.route(s, picks, pairs, l.experts, t, plan);
++        const items: u32 = @intCast(grouped.maxItems(pairs, l.experts, t));
+         {
+             var a: launch_.Args = .{};
+             inline for (.{ l.words, l.scales, l.su_sv, l.metas, l.lut_fp16, x, plan.items, plan.counts, plan.members, scratch }) |v| a.add(v);
+-            inline for (.{ l.dims, l.inter, l.experts, p.top_k, p.pick_stride, @as(u32, @intCast(p.x_stride)), p.split, flags }) |v| a.add(v);
+-            try launch_.launch(g.gu, .{ .grid = .{ .x = (l.inter >> 7) * 2, .y = items }, .block = .{ .x = 256 } }, s, &a);
++            inline for (.{ l.dims, l.inter, l.experts, p.top_k, p.pick_stride, @as(u32, @intCast(p.x_stride)) }) |v| a.add(v);
++            if (!p.mma) a.add(p.split);
++            a.add(flags);
++            try launch_.launch(if (p.mma) g.gu_mma else g.gu, .{ .grid = .{ .x = (l.inter >> 7) * 2, .y = items }, .block = .{ .x = 256 } }, s, &a);
+         }
+         {
+             var a: launch_.Args = .{};
+@@ -102,7 +112,7 @@ pub fn launch(g: Grouped, router: grouped.Router, plan: grouped.Plan, s: Stream,
+             var a: launch_.Args = .{};
+             inline for (.{ l.words, l.scales, l.su_sv, l.metas, l.lut_fp16, act, plan.items, plan.counts, plan.members, ey }) |v| a.add(v);
+             inline for (.{ l.dims, l.inter, l.experts, p.top_k, p.pick_stride, p.out_slot_stride, flags }) |v| a.add(v);
+-            try launch_.launch(g.down, .{ .grid = .{ .x = l.dims >> 7, .y = items }, .block = .{ .x = 256 } }, s, &a);
++            try launch_.launch(if (p.mma) g.down_mma else g.down, .{ .grid = .{ .x = l.dims >> 7, .y = items }, .block = .{ .x = 256 } }, s, &a);
+         }
+         done += take;
+     }
+@@ -113,4 +123,5 @@ test "CUDA TFQ5: grouped MoE threshold and chunk rows" {
+     try std.testing.expectEqual(@as(usize, 1024), chunkRows(1024 * 8 * 3 * 512 * 4, 8, 512));
+     try std.testing.expectEqual(@as(usize, 0), chunkRows(8 * 3 * 512 * 4 - 1, 8, 512));
+     try std.testing.expectEqual(@as(usize, 256 + 32), grouped.maxItems(8 * 64, 256, tile));
++    try std.testing.expect(grouped.maxItems(8 * 1024, 256, mma_tile) <= grouped.maxItems(8 * 1024, 256, tile));
+ }
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 651bf041d..ce27aadc5 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -54,6 +54,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+             readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+             tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
++            tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
+ 
+             pub fn resolve() Forms {
+                 return .{
+@@ -66,6 +67,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+                     .readout_fused = @import("readout_fused.zig").on(),
+                     .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
++                    .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
+                 };
+             }
+ 
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 83f68b1a3..c86b92445 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -133,8 +133,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 e.busy_chunk,
+                 // TF_FLASHNEXT_GDN_FUSED, _GDN_CHAIN_TPR (bit 1) and _ROUTED_PLAN (bit 2)
+                 @intFromBool(f.gdn_fused) | @as(u64, @intFromBool(f.gdn_chain_tpr)) << 1 | @as(u64, @intFromBool(f.routed_plan)) << 2,
+-                // TF_FLASHNEXT_HC_FUSE, TF_FLASHNEXT_READOUT_FUSED in bit 1, TF_FLASHNEXT_TFQ3_MMA in bit 2
+-                @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1 | @as(u64, @intFromBool(f.tfq3_mma)) << 2,
++                // TF_FLASHNEXT_HC_FUSE, TF_FLASHNEXT_READOUT_FUSED in bit 1, _TFQ3_MMA in bit 2, _TFQ5_MMA in bit 3
++                @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1 | @as(u64, @intFromBool(f.tfq3_mma)) << 2 | @as(u64, @intFromBool(f.tfq5_mma)) << 3,
+                 @intFromBool(f.in_pass),
+                 f.readout_rows,
+                 f.fact_rows,
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index e3a3909e2..e4929f664 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -26,12 +26,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const sx = @import("cuda_shared_moe.zig").NS(S).take(self, native, tk, tl.layer, n);
+                 const side = if (sx != null) null else try shared.fork(self, native, n);
+                 const sl: u32 = @intCast(s.slots);
++                // TF_FLASHNEXT_TFQ5_MMA takes every pass, so a row's arithmetic does not depend on its pass's width
++                const mma = self.k.forms.tfq5_mma;
+                 if (sx) |sh| {
+                     try cuda.tfq5_shared.launch(tk, tk.shared.?, self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, .swiglu_plain, sh);
+-                } else if (self.k.tfq5_grouped != null and cuda.tfq5_prompt.takes(n)) {
++                } else if (self.k.tfq5_grouped != null and (mma or cuda.tfq5_prompt.takes(n))) {
+                     // the per-pair gate/up's input split (TF_CUDA_TFQ5_MOE_GU_SPLIT), so the bytes stay theirs
+                     const split = cuda.tfq5.moe_rt.guSplit(tl.layer.dims, tl.layer.inter, sl - 1, if (tk.gu_split) |g| g.sms else null);
+-                    const p: cuda.tfq5_prompt.Pass = .{ .x = s.mixed, .x_stride = dims, .picks = picks, .pick_stride = sl, .ey = s.y, .out_slot_stride = sl, .rows = n, .top_k = sl - 1, .split = split, .mode = .swiglu_plain, .in_f32 = false, .out_f32 = true };
++                    const p: cuda.tfq5_prompt.Pass = .{ .x = s.mixed, .x_stride = dims, .picks = picks, .pick_stride = sl, .ey = s.y, .out_slot_stride = sl, .rows = n, .top_k = sl - 1, .split = split, .mode = .swiglu_plain, .in_f32 = false, .out_f32 = true, .mma = mma };
+                     try cuda.tfq5_prompt.launch(self.k.tfq5_grouped.?, self.k.router, plan, self.stream, tl.layer, p, s.moe_act, s.cap * s.slots * wt.moe_w * 2);
+                 } else try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, .swiglu_plain, false, true);
+                 if (sx != null) {} else if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+diff --git a/zig/src/native/cuda_disk_policy_test.zig b/zig/src/native/cuda_disk_policy_test.zig
+index 143650094..116c666a7 100644
+--- a/zig/src/native/cuda_disk_policy_test.zig
++++ b/zig/src/native/cuda_disk_policy_test.zig
+@@ -186,6 +186,9 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
+     k.forms.tfq3_mma = true; // TF_FLASHNEXT_TFQ3_MMA=1: grouped FP16 MMA routed MoE prefill
+     try changed.append(t.allocator, try flashKey(&x, &c));
+     k.forms.tfq3_mma = false;
++    k.forms.tfq5_mma = true; // TF_FLASHNEXT_TFQ5_MMA=1: FP16 MMA routed MoE on every TFQ5 pass
++    try changed.append(t.allocator, try flashKey(&x, &c));
++    k.forms.tfq5_mma = false;
+     k.expert_tile = .{ .mod = undefined, .fns = undefined, .resident = .{ 64, 64 }, .selection = .up };
+     const up = try flashKey(&x, &c);
+     k.expert_tile.?.selection = .both; // the same grids: the selection alone moves the key
+@@ -226,7 +229,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+     const env = @import("sys").env;
+     const Engine = @typeInfo(@FieldType(flash.Cuda, "engine")).pointer.child;
+     const Forms = @FieldType(@FieldType(Engine, "batch_k"), "forms");
+-    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA" };
++    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA", "TF_FLASHNEXT_TFQ5_MMA" };
+     for (names) |n| _ = env.unsetenv(n);
+     defer for (names) |n| {
+         _ = env.unsetenv(n);
+@@ -241,7 +244,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+     try t.expect(Forms.resolve().readout_fused); // TF_FLASHNEXT_READOUT_FUSED is on unless set to 0
+     for (names) |n| _ = env.setenv(n, "0", 1);
+     const never = std.math.maxInt(usize);
+-    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false }, Forms.resolve());
++    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false, .tfq5_mma = false }, Forms.resolve());
+     _ = env.setenv("TF_FLASHNEXT_READOUT_ROWS", "128", 1);
+     _ = env.setenv("TF_FLASHNEXT_FACT_ROWS", "32", 1);
+     try t.expectEqual(@as(usize, 128), Forms.resolve().readout_rows);
+@@ -253,6 +256,8 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+     _ = env.setenv("TF_FLASHNEXT_TFQ3_MMA", "1", 1);
+     try t.expect(Forms.resolve().tfq3_mma);
+     try t.expect(Forms.resolve().tfq3Mma(false) and !Forms.resolve().tfq3Mma(true)); // 1: MMA on TFQ3-only layers
++    _ = env.setenv("TF_FLASHNEXT_TFQ5_MMA", "1", 1);
++    try t.expect(Forms.resolve().tfq5_mma);
+ }
+ 
+ test "disk identity: the fused read-out is on unless TF_FLASHNEXT_READOUT_FUSED is 0" {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 77b03f0d1..f211136c9 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -312,6 +312,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
+     .{ .name = "TF_FLASHNEXT_TFQ3_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for TFQ3 routed MoE prefill)" },
++    .{ .name = "TF_FLASHNEXT_TFQ5_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for every TFQ5 routed MoE pass)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS_GREEDY", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 8; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_GREEDY_WIDE", .scope = .flashnext, .kind = .size, .forms = "a whole round width from 0 to the native size maximum (default 4)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 39992b239..c2ab65a2c 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 65 settings: 43 switches, 14 integers, 3 reals, 5 structured" {
++test "Flash Next strict env: the table holds all 66 settings: 44 switches, 14 integers, 3 reals, 5 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 43, 14, 3, 5 }, counts);
++    try t.expectEqual([4]usize{ 44, 14, 3, 5 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index f4d0c6c6d..d0c510e6e 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -193,7 +193,7 @@ zig/src/families/inkling2/metal/backend.zig	c986cb4ad0a4a478f4101fd5e5abec5dda9c
+ zig/src/families/inkling2/metal/forward_final.zig	51f7d543c16cd18133860dc8ac3c1381a90be52605913005d229c2770e64c1fd	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_chunks.zig	da59ade27effe52e739d657e5d41e9a807ed0f7d82c380dc4c22f397eefa5058	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_feed.zig	5f7abd48dc19327805d8ddedd5545202d62fa12f74b77544ecbed21355d21f07	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #6742: whole-pass chunks take the backend's prefill rows (default 256, as main)
+-zig/src/platform/environment.zig	11c16f12dfca9d3a79f4bc9a69bdd61fe9d4f279820d3ca257b3fd95186ad4b1	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default); TF_CUDA_TFQ5_MOE_GU_SPLIT registered (opt-in TFQ5 MoE gate/up split, off by default); recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged; TF_CUDA_TFQ5_MOE_SHARED registered (opt-in shared expert inside the TFQ5 MoE launches, off by default)
++zig/src/platform/environment.zig	1ae93b83b80ad2cb6b12c7e40f1900ca8a7a9479904bb49bbf0f7c80e8f1a42e	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default); TF_CUDA_TFQ5_MOE_GU_SPLIT registered (opt-in TFQ5 MoE gate/up split, off by default); recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged; TF_CUDA_TFQ5_MOE_SHARED registered (opt-in shared expert inside the TFQ5 MoE launches, off by default)
+ zig/kernels/metal/inkling2/loop.metal	75b113c9e0668d52d53b2c1a675b90c527453317ff658c1f5d80599170ab8339	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/kernels/metal/inkling2/visit_dense.metal	0d153b525bd731fe39ae639f40e0e446f39e1aa54a80cdee18fec3120da20554	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/families/inkling2/metal/dense.zig	36b46b5dcbea241a315e51e0764197c48a42d08158bf7c683dab950370370aba	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+-- 
+2.53.0
+

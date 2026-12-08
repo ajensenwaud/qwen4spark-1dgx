@@ -19,6 +19,7 @@ serve_cmd() {
   echo "docker run -d --name $CONTAINER --gpus all --network host --ipc host" \
        "-e TENSORFOLD_MEMORY_RESERVE_GIB=$RESERVE_GIB -e TF_FLASHNEXT_DRAFTS=$DRAFTS -e TF_FLASHNEXT_DRAFTS_GREEDY=$DRAFTS" \
        "-e TF_FLASHNEXT_TABLE_WARM=$TABLE_WARM -e TF_CUDA_TFQ5_MOE_GU_SPLIT=$GU_SPLIT" \
+       "-e TF_CUDA_TFQ5_MOE_SHARED=$SHARED_MOE -e TF_FLASHNEXT_TFQ5_MMA=$PROMPT_MMA" \
        "${CHUNK_SOLO:+-e TF_FLASHNEXT_CHUNK_SOLO=$CHUNK_SOLO}" \
        "-v $MODEL_DIR:/model:ro $drafter -v $TF_DIR/zig-out:/tf:ro" \
        "--entrypoint /tf/native/bin/tensorfold-native $IMAGE $serve"

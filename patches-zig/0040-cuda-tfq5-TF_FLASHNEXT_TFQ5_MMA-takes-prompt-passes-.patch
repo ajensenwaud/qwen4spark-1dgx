@@ -1,0 +1,95 @@
+From 5a68a0f52207fba69413d8618c86254ccf214d79 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:55:59 +1100
+Subject: [PATCH 40/42] cuda tfq5: TF_FLASHNEXT_TFQ5_MMA takes prompt passes
+ only
+
+The FP16 MMA routed MoE now runs only where the exact grouped kernels
+would (passes over 64 rows). Decode and verify passes keep the per-pair
+kernels, so their tokens and speed are the flag-off build's. A row's
+bytes now depend on its pass's width, as the variable says.
+---
+ zig/src/cuda/tfq5_moe_prompt.zig               | 2 +-
+ zig/src/families/flashnext/cuda_moe_native.zig | 8 +++-----
+ zig/src/native/cuda_disk_policy_test.zig       | 2 +-
+ zig/src/platform/environment.zig               | 2 +-
+ zig/tests/fixtures/gradient-serving.tsv        | 2 +-
+ 5 files changed, 7 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/cuda/tfq5_moe_prompt.zig b/zig/src/cuda/tfq5_moe_prompt.zig
+index fae4da177..b0d7171fb 100644
+--- a/zig/src/cuda/tfq5_moe_prompt.zig
++++ b/zig/src/cuda/tfq5_moe_prompt.zig
+@@ -67,7 +67,7 @@ pub const Pass = struct {
+     param1: f32 = 0,
+     in_f32: bool,
+     out_f32: bool,
+-    /// The opt-in FP16 MMA kernels (TF_FLASHNEXT_TFQ5_MMA): not bit-exact with the per-pair kernels.
++    /// Opt-in FP16 MMA (TF_FLASHNEXT_TFQ5_MMA): not the per-pair bytes, so a row's depend on its pass's width.
+     mma: bool = false,
+ };
+ 
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index e4929f664..a889093ab 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -26,14 +26,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const sx = @import("cuda_shared_moe.zig").NS(S).take(self, native, tk, tl.layer, n);
+                 const side = if (sx != null) null else try shared.fork(self, native, n);
+                 const sl: u32 = @intCast(s.slots);
+-                // TF_FLASHNEXT_TFQ5_MMA takes every pass, so a row's arithmetic does not depend on its pass's width
+-                const mma = self.k.forms.tfq5_mma;
+                 if (sx) |sh| {
+                     try cuda.tfq5_shared.launch(tk, tk.shared.?, self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, .swiglu_plain, sh);
+-                } else if (self.k.tfq5_grouped != null and (mma or cuda.tfq5_prompt.takes(n))) {
+-                    // the per-pair gate/up's input split (TF_CUDA_TFQ5_MOE_GU_SPLIT), so the bytes stay theirs
++                } else if (self.k.tfq5_grouped != null and cuda.tfq5_prompt.takes(n)) {
++                    // the per-pair split keeps their bytes; TF_FLASHNEXT_TFQ5_MMA: prompt passes only, on FP16 MMA
+                     const split = cuda.tfq5.moe_rt.guSplit(tl.layer.dims, tl.layer.inter, sl - 1, if (tk.gu_split) |g| g.sms else null);
+-                    const p: cuda.tfq5_prompt.Pass = .{ .x = s.mixed, .x_stride = dims, .picks = picks, .pick_stride = sl, .ey = s.y, .out_slot_stride = sl, .rows = n, .top_k = sl - 1, .split = split, .mode = .swiglu_plain, .in_f32 = false, .out_f32 = true, .mma = mma };
++                    const p: cuda.tfq5_prompt.Pass = .{ .x = s.mixed, .x_stride = dims, .picks = picks, .pick_stride = sl, .ey = s.y, .out_slot_stride = sl, .rows = n, .top_k = sl - 1, .split = split, .mode = .swiglu_plain, .in_f32 = false, .out_f32 = true, .mma = self.k.forms.tfq5_mma };
+                     try cuda.tfq5_prompt.launch(self.k.tfq5_grouped.?, self.k.router, plan, self.stream, tl.layer, p, s.moe_act, s.cap * s.slots * wt.moe_w * 2);
+                 } else try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, .swiglu_plain, false, true);
+                 if (sx != null) {} else if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").NS(S).run(self, native, n);
+diff --git a/zig/src/native/cuda_disk_policy_test.zig b/zig/src/native/cuda_disk_policy_test.zig
+index 116c666a7..4f4e7bc4e 100644
+--- a/zig/src/native/cuda_disk_policy_test.zig
++++ b/zig/src/native/cuda_disk_policy_test.zig
+@@ -186,7 +186,7 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
+     k.forms.tfq3_mma = true; // TF_FLASHNEXT_TFQ3_MMA=1: grouped FP16 MMA routed MoE prefill
+     try changed.append(t.allocator, try flashKey(&x, &c));
+     k.forms.tfq3_mma = false;
+-    k.forms.tfq5_mma = true; // TF_FLASHNEXT_TFQ5_MMA=1: FP16 MMA routed MoE on every TFQ5 pass
++    k.forms.tfq5_mma = true; // TF_FLASHNEXT_TFQ5_MMA=1: FP16 MMA routed MoE on TFQ5 prompt passes
+     try changed.append(t.allocator, try flashKey(&x, &c));
+     k.forms.tfq5_mma = false;
+     k.expert_tile = .{ .mod = undefined, .fns = undefined, .resident = .{ 64, 64 }, .selection = .up };
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index f211136c9..e36651f3b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -312,7 +312,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
+     .{ .name = "TF_FLASHNEXT_TFQ3_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for TFQ3 routed MoE prefill)" },
+-    .{ .name = "TF_FLASHNEXT_TFQ5_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for every TFQ5 routed MoE pass)" },
++    .{ .name = "TF_FLASHNEXT_TFQ5_MMA", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 uses grouped FP16 Tensor-Core MMA kernels for TFQ5 routed MoE passes over 64 rows)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_DRAFTS_GREEDY", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 8; clamped to 1 through 15)" },
+     .{ .name = "TF_FLASHNEXT_GREEDY_WIDE", .scope = .flashnext, .kind = .size, .forms = "a whole round width from 0 to the native size maximum (default 4)" },
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index d0c510e6e..550b0cfed 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -193,7 +193,7 @@ zig/src/families/inkling2/metal/backend.zig	c986cb4ad0a4a478f4101fd5e5abec5dda9c
+ zig/src/families/inkling2/metal/forward_final.zig	51f7d543c16cd18133860dc8ac3c1381a90be52605913005d229c2770e64c1fd	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_chunks.zig	da59ade27effe52e739d657e5d41e9a807ed0f7d82c380dc4c22f397eefa5058	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_feed.zig	5f7abd48dc19327805d8ddedd5545202d62fa12f74b77544ecbed21355d21f07	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #6742: whole-pass chunks take the backend's prefill rows (default 256, as main)
+-zig/src/platform/environment.zig	1ae93b83b80ad2cb6b12c7e40f1900ca8a7a9479904bb49bbf0f7c80e8f1a42e	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default); TF_CUDA_TFQ5_MOE_GU_SPLIT registered (opt-in TFQ5 MoE gate/up split, off by default); recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged; TF_CUDA_TFQ5_MOE_SHARED registered (opt-in shared expert inside the TFQ5 MoE launches, off by default)
++zig/src/platform/environment.zig	c6161c3df10ccb247f213ccd76d1989584c81aa8367aab2d0561f69b191158e8	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default); TF_CUDA_TFQ5_MOE_GU_SPLIT registered (opt-in TFQ5 MoE gate/up split, off by default); recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged; TF_CUDA_TFQ5_MOE_SHARED registered (opt-in shared expert inside the TFQ5 MoE launches, off by default)
+ zig/kernels/metal/inkling2/loop.metal	75b113c9e0668d52d53b2c1a675b90c527453317ff658c1f5d80599170ab8339	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/kernels/metal/inkling2/visit_dense.metal	0d153b525bd731fe39ae639f40e0e446f39e1aa54a80cdee18fec3120da20554	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/families/inkling2/metal/dense.zig	36b46b5dcbea241a315e51e0764197c48a42d08158bf7c683dab950370370aba	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+-- 
+2.53.0
+

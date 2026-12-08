@@ -20,14 +20,18 @@ scripts/make_pack.sh      # the pack, from Qwen's weights and the TFQ5 experts o
 ./stop.sh
 ```
 
+Packs made before 9 December keep the layer-mixing matrices in bf16. They still serve, only slower: run
+`scripts/make_pack.sh` again to rebuild the pack.
+
 Settings in `scripts/config.sh` (override in `scripts/local.sh`): `SHAPE=long` (one conversation at 1M) or
 `SHAPE=agents` (eight at 128K each), `DRAFTER=1|dflash2|0`, `TABLE_WARM=1|0` (n-gram table read into RAM at start; on
 by default). `VISION=1` serves images and video; run `VISION=1 scripts/prepare.sh` once first so the video
-decoder is built, or the serve takes images only.
+decoder is built, or the serve takes images only. `PROMPT_MMA=1` reads prompts on tensor cores, about 1.6x faster
+(2,552 against 1,615 tok/s on a 16K prompt), but replies may then differ between a resumed and a fresh request.
 
 `DRAFTER=dflash2` is opt-in: RadixArk's DFlash2 drafter on one stream, the MTP head past one stream and for tool calls.
-It is 17 % faster on one stream (110 / 105 tok/s at temperature 0 / 1) and within 2 % of the MTP head at four and
-eight, but slower on prose.
+It is 11-12 % faster on one stream (116 / 108 tok/s at temperature 0 / 1) and within 1 % of the MTP head at four and
+eight at temperature 0, but slower on prose.
 `start.sh` fetches it from the Hub on first use. Its repo has no licence, so it is not bundled here.
 
 ## Model
@@ -37,46 +41,48 @@ eight, but slower on prose.
 | Size | 47 GB on disk, about 25 GiB in memory |
 | Experts | TFQ5, 4.5 bpw |
 | Attention, DeltaNet, output head | MLX affine 4-bit, groups of 32 |
-| Residual-stream mixers, embeddings, shared experts, routers | bf16 as released by Qwen |
+| Layer-mixing matrices of the residual-stream mixers | MLX affine 8-bit, groups of 32 |
+| Mixer norms, embeddings, shared experts, routers | bf16 as released by Qwen |
 | N-gram table | 8-bit, read into RAM at start |
 | Drafter | the model's MTP head, bf16 as released |
 
 ## Quality
 
 Settings: one Spark, thinking off, greedy, eight streams. Reference: RadixArk's NVFP4 experts with bf16 dense layers
-on the same engine. GSM8K is measured on build `89aae9b`, MMLU-Pro and HumanEval on an earlier build.
+on the same engine. GSM8K is measured on build `4bf37ca` with this pack, MMLU-Pro and HumanEval on an earlier build
+with the layer-mixing matrices in bf16.
 
 | Task | Qwen4Spark | NVFP4 reference |
 |---|---|---|
-| GSM8K (500) | 96.0 % | 96.6 % |
+| GSM8K (500) | 95.2 % | 96.6 % |
 | MMLU-Pro (500) | 75.4 % | 75.8 % |
 | HumanEval (164) | 91.5 % | 92.7 % |
 
-Perplexity against the bf16 model: +3.6 % on wikitext, +2.2 % on code.
+Perplexity against the bf16 model: +3.7 % on wikitext, +2.0 % on code.
 
 ## Speed
 
-Settings: build `89aae9b` (TensorFold main `ebde15d1a` with #6737 and `patches-zig/` 0001-0029), MTP depth 2,
-`TABLE_WARM=1`, `GU_SPLIT=1`.
+Settings: build `4bf37ca` (TensorFold main `ebde15d1a` with #6737 and `patches-zig/` 0001-0042), MTP depth 2,
+`TABLE_WARM=1`, `GU_SPLIT=1`, `SHARED_MOE=1`.
 
 One conversation at the 1M window (`SHAPE=long`), 256-token replies, decode at temperature 0 / 1:
 
 | Context | With the drafter | Plain | Reading the prompt |
 |---|---|---|---|
-| 128K | 76.2 / 76.6 tok/s | 45.9 / 44.8 tok/s | 1662 tok/s |
-| 256K | 75.4 / 70.0 tok/s | 43.3 / 42.7 tok/s | 1440 tok/s |
-| 512K | 68.7 / 63.5 tok/s | 40.9 / 40.4 tok/s | 1230 tok/s |
-| 1M | 57.2 / 54.3 tok/s | 36.2 / 34.0 tok/s | 1021 tok/s |
+| 128K | 86.7 / 79.7 tok/s | 50.2 / 49.2 tok/s | 1658 tok/s |
+| 256K | 78.7 / 77.7 tok/s | 48.0 / 47.3 tok/s | 1456 tok/s |
+| 512K | 74.4 / 68.0 tok/s | 45.0 / 43.4 tok/s | 1233 tok/s |
+| 1M | 64.6 / 59.6 tok/s | 40.4 / 39.5 tok/s | 1031 tok/s |
 
-Short prompts, 16 coding and chat prompts in turn, temperature 0 / 1: 94.4 / 90.8 tok/s with the drafter, 49.9 / 49.3 plain.
+Short prompts, 16 coding and chat prompts in turn, temperature 0 / 1: 103.3 / 97.0 tok/s with the drafter, 55.6 / 54.7 plain.
 
 Eight conversations at 128K each (`SHAPE=agents`), short prompts, total tok/s at temperature 0 / 1:
 
 | Streams | With the drafter | Plain |
 |---|---|---|
-| 1 | 100.4 / 93.1 | 50.1 / 49.6 |
-| 4 | 167.5 / 155.3 | 123.5 / 124.2 |
-| 8 | 237.0 / 208.0 | 197.1 / 175.1 |
+| 1 | 127.7 / 101.3 | 55.9 / 55.4 |
+| 4 | 180.3 / 168.4 | 130.2 / 131.5 |
+| 8 | 255.2 / 222.1 | 209.0 / 185.4 |
 
 ## Credits and licence
 

@@ -1,0 +1,361 @@
+From c028239cbd8180976c89c67b7ad37f4d5144131e Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:09:25 +1100
+Subject: [PATCH 33/42] flashnext cuda: QSA block selection over a cluster of
+ CTAs a row
+
+A decode row over a long context ran fn_qsa_select on one CTA: four
+radix passes and two selection passes over up to 262K block scores on
+one SM while 47 sat idle. fn_qsa_select_cl splits each row over a
+cluster of 8 CTAs, adds the slices' histograms through distributed
+shared memory and places each slice's picks where the one-CTA kernel
+puts them. Counts are integers, so the cut, the equal keys taken and
+every id, count and flag are the same bytes.
+
+Launches of up to 3 rows (one stream's drafted round) past 32,768
+complete blocks (128K tokens) take it on sm_90 and later: on GB10 one
+row at 1M is 178 us one CTA against 58 clustered, but at 32K it is 12
+against 25, and 8 rows take two waves. Prompt passes keep one CTA a row.
+---
+ zig/kernels/cuda/flashnext_batch.cu           |   2 +
+ zig/kernels/cuda/flashnext_qsa_select_cl.cuh  | 141 ++++++++++++++++++
+ zig/src/families/flashnext/cuda_batch.zig     |  12 +-
+ .../families/flashnext/cuda_batch_kernels.zig |   3 +
+ zig/src/families/flashnext/cuda_launch.zig    |   1 +
+ .../flashnext/cuda_mtp_prefill_test.zig       |   1 +
+ .../flashnext/cuda_paging_batch_test.zig      |   1 +
+ .../families/flashnext/cuda_qsa_select.zig    |  49 ++++++
+ zig/tests/fixtures/gradient-serving.tsv       |   6 +-
+ 9 files changed, 202 insertions(+), 14 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_qsa_select_cl.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_qsa_select.zig
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index b342df552..9786401f0 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -585,6 +585,8 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+     out[i] = p >= first && p < first + local ? p - first : local;
+ }
+ 
++#include "flashnext_qsa_select_cl.cuh"
++
+ #include "flashnext_gdn_tpr.cuh"
+ 
+ // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
+diff --git a/zig/kernels/cuda/flashnext_qsa_select_cl.cuh b/zig/kernels/cuda/flashnext_qsa_select_cl.cuh
+new file mode 100644
+index 000000000..c29919806
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_qsa_select_cl.cuh
+@@ -0,0 +1,141 @@
++// fn_qsa_select over a cluster of CTAs a row, histograms added through DSMEM: integer counts, so its exact bytes.
++#include <cooperative_groups.h>
++
++constexpr int kQsaClMax = 8;  // CTAs a cluster (the portable maximum)
++
++// A radix pass's histogram of the slice's keys under the cut so far: one shared add a warp a distinct bin.
++__device__ __forceinline__ void fn_qsa_hist_slice(const float* __restrict__ row, int lo, int hi, int p, uint32_t cut,
++                                                  int* hist) {
++    const int shift = 24 - 8 * p, lane = threadIdx.x & 31;
++    constexpr int U = 8;  // a thread's keys in flight before their adds
++    for (int b0 = lo; b0 < hi; b0 += U * blockDim.x) {
++        float v[U];
++#pragma unroll
++        for (int u = 0; u < U; ++u) {
++            const int b = b0 + u * blockDim.x + threadIdx.x;
++            v[u] = b < hi ? row[b] : 0.0f;
++        }
++#pragma unroll
++        for (int u = 0; u < U; ++u) {
++            const int b = b0 + u * blockDim.x + threadIdx.x;
++            const uint32_t k = fn_qsa_key(v[u]);
++            const bool in = b < hi && (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8)));
++            const unsigned act = __ballot_sync(0xffffffffu, in);
++            if (in) {
++                const int d = static_cast<int>((k >> shift) & 0xFF);
++                const unsigned peers = __match_any_sync(act, d);
++                if (lane == __ffs(peers) - 1) atomicAdd(&hist[d], __popc(peers));
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_cl(const float* __restrict__ sc,
++                                                                    const int* __restrict__ pos0, int* __restrict__ ids,
++                                                                    int* __restrict__ nkr, int* __restrict__ spr,
++                                                                    int nb, int idw, int top, int ratio) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    namespace cg = cooperative_groups;
++    cg::cluster_group cl = cg::this_cluster();
++    __shared__ int hist[2][256];
++    __shared__ int tot[256];
++    __shared__ int warp_sums[32];
++    __shared__ int ex[2];  // this CTA's keys above the cut and equal to it, read by the cluster
++    __shared__ uint32_t cut_s;
++    __shared__ int need_s;
++    const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
++    const int r = blockIdx.y;
++    const int end = *pos0 + r + 1;
++    const int complete = end / ratio;
++    if (complete <= top) {  // the whole cluster leaves together: no barrier waits on a CTA that left
++        if (rank == 0 && threadIdx.x == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++        }
++        return;
++    }
++    const float* row = sc + static_cast<long long>(r) * nb;
++    int* out = ids + static_cast<long long>(r) * idw;
++    const int per = (complete + CL - 1) / CL;
++    const int lo = min(complete, rank * per), hi = min(complete, lo + per);
++    uint32_t cut = 0;
++    int need = top;
++    for (int p = 0; p < 4; ++p) {
++        int* h = hist[p & 1];
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) h[i] = 0;
++        __syncthreads();
++        fn_qsa_hist_slice(row, lo, hi, p, cut, h);
++        cl.sync();  // every slice's histogram is in; the last pass's other buffer is no longer read
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
++            int sum = 0;
++            for (int x = 0; x < CL; ++x) sum += cl.map_shared_rank(h, x)[i];
++            tot[i] = sum;
++        }
++        __syncthreads();
++        if (threadIdx.x < 32) fn_qsa_bin_cut(tot, need, cut, 24 - 8 * p, &cut_s, &need_s);
++        __syncthreads();
++        cut = cut_s;
++        need = need_s;
++        __syncthreads();
++    }
++    // the slice's warp runs, as fn_qsa_select splits a whole row
++    const int lane = threadIdx.x & 31;
++    const int warps = static_cast<int>(blockDim.x) >> 5, warp = threadIdx.x >> 5;
++    const int steps = (hi - lo + 32 * warps - 1) / (32 * warps);
++    const int w0 = lo + warp * steps * 32;
++    const unsigned below = (1u << lane) - 1u;
++    int na = 0, ne = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < hi ? fn_qsa_key(row[b]) : 0u;
++        na += __popc(__ballot_sync(0xffffffffu, b < hi && k > cut));
++        ne += __popc(__ballot_sync(0xffffffffu, b < hi && k == cut));
++    }
++    int ne_cta = 0, na_cta = 0;
++    const int eq_in = __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? ne : 0, warp_sums, &ne_cta), 0) - ne;
++    fn_block_scan(lane == 0 ? na : 0, warp_sums, &na_cta);
++    if (threadIdx.x == 0) {
++        ex[0] = na_cta;
++        ex[1] = ne_cta;
++    }
++    cl.sync();
++    int eq_before = 0, place_before = 0;  // the slices before this one: equal keys, and picks
++    for (int x = 0; x < rank; ++x) {
++        const int* rx = cl.map_shared_rank(ex, x);
++        const int xa = rx[0], xe = rx[1];
++        place_before += xa + max(0, min(xe, need - eq_before));
++        eq_before += xe;
++    }
++    cl.sync();  // no distributed shared memory read after this: CTAs may leave
++    const int take = max(0, min(ne, need - (eq_before + eq_in)));
++    const int mine = na + take;
++    int total = 0;
++    int place = place_before + __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? mine : 0, warp_sums, &total), 0) - mine;
++    int eq_seen = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < hi ? fn_qsa_key(row[b]) : 0u;
++        const unsigned eq = __ballot_sync(0xffffffffu, b < hi && k == cut);
++        const bool chosen = b < hi && (k > cut || (k == cut && eq_seen + __popc(eq & below) < take));
++        const unsigned ch = __ballot_sync(0xffffffffu, chosen);
++        if (chosen) {
++            const int at = place + __popc(ch & below);
++            for (int j = 0; j < ratio; ++j) out[at * ratio + j] = b * ratio + j;
++        }
++        place += __popc(ch);
++        eq_seen += __popc(eq);
++    }
++    if (rank == 0) {
++        if (threadIdx.x < ratio) {
++            const int tail = ratio * complete + threadIdx.x;
++            if (tail < end) out[top * ratio + threadIdx.x] = tail;
++        }
++        if (threadIdx.x == 0) {
++            nkr[r] = top * ratio + end - ratio * complete;
++            spr[r] = 1;
++        }
++    }
++#else
++    __trap();  // launched only on sm_90 and later (clusters)
++#endif
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index a39e01945..ddee95c00 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -386,17 +386,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                             const sel = r0 - g0; // this block's rows in the selection buffers
+                             // rows past `top` complete blocks score theirs; _scores leaves the rest
+                             if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
+-                            var a: cuda.Args = .{};
+-                            a.add(self.seq.scores);
+-                            a.add(pos);
+-                            a.add(s.qids + sel * idw * 4);
+-                            a.add(s.qnk + sel * 4);
+-                            a.add(s.qspr + sel * 4);
+-                            a.add(cint(nb));
+-                            a.add(cint(idw));
+-                            a.add(cint(top));
+-                            a.add(cint(ratio));
+-                            try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
++                            try @import("cuda_qsa_select.zig").NS(S).run(self, m, ends, pos, s.qids + sel * idw * 4, s.qnk + sel * 4, s.qspr + sel * 4, nb);
+                             if (!fused) {
+                                 const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                                 try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index a20f3a13b..651bf041d 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -137,6 +137,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             /// Each sparse row's top blocks (attention._select / _select_tiles), native.
+             select: cuda.Function,
+             select_lanes: cuda.Function,
++            /// fn_qsa_select over a cluster of CTAs a row (sm_90 on): a few long rows, the same ids.
++            select_cl: ?cuda.Function,
+ 
+             pub fn load(d: *const cuda.Driver) !Kernels {
+                 if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -192,6 +194,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 k.shift = try k.batch.function("fn_shift_window");
+                 k.select = try k.batch.function("fn_qsa_select");
+                 k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
++                k.select_cl = if (try d.currentCapability() >= 90) try k.batch.function("fn_qsa_select_cl") else null;
+                 k.gdn = try Gdn.load(k.batch, "");
+                 k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+                 k.front_log = try k.batch.function("fn_gdn_front_log");
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 680370fd6..a4f287911 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -482,6 +482,7 @@ test {
+     _ = @import("cuda_single_slice_test.zig").NS(served);
+     _ = @import("cuda_batch_state_test.zig").NS(served);
+     _ = @import("cuda_nvfp4_tile.zig");
++    _ = @import("cuda_qsa_select.zig");
+     _ = @import("cuda_sequence_completion_test.zig").NS(served);
+     _ = @import("cuda_chunk.zig").NS(served);
+     _ = @import("cuda_seq_bytes.zig").NS(served);
+diff --git a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+index ab52dbadd..b40598541 100644
+--- a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+@@ -61,6 +61,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             driver.api.cuLaunchKernel = CacheTri.launch;
+             var k: B.Kernels = undefined;
+             k.select = .{ .d = &driver, .handle = @ptrFromInt(1) };
++            k.select_cl = null;
+             var s: B.Scratch = undefined;
+             s.inv = 0;
+             s.dummy = 0;
+diff --git a/zig/src/families/flashnext/cuda_paging_batch_test.zig b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+index f31a15ef1..b354243e1 100644
+--- a/zig/src/families/flashnext/cuda_paging_batch_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+@@ -102,6 +102,7 @@ pub fn NS(comptime _: flashnext_geom.Shape) type {
+             k.tiles.fact_fold = fun(&driver, 2);
+             k.lane = fun(&driver, 3);
+             k.select = fun(&driver, 4);
++            k.select_cl = null;
+             var s: B.Scratch = undefined;
+             s.mixed = 0x100000000;
+             s.xsm = 0x200000000;
+diff --git a/zig/src/families/flashnext/cuda_qsa_select.zig b/zig/src/families/flashnext/cuda_qsa_select.zig
+new file mode 100644
+index 000000000..1f7c421f6
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_qsa_select.zig
+@@ -0,0 +1,49 @@
++const flashnext_geom = @import("cuda_shape.zig");
++
++pub fn NS(comptime S: flashnext_geom.Shape) type {
++    return struct {
++        //! Top-block selection a CTA a row, or a cluster of CTAs a row for a few long rows: the same bytes.
++        const cuda = @import("cuda");
++        const wt = @import("cuda_prompt_wt.zig").NS(S);
++
++        /// CTAs a cluster a row (fn_qsa_select_cl's kQsaClMax).
++        pub const cluster: u32 = 8;
++        /// Rows a launch at most for the cluster form (one stream's drafted round); 8 rows take two waves on GB10.
++        pub const cluster_rows: usize = 3;
++        /// Complete blocks a row from which the cluster form pays on GB10 (128K tokens at ratio 4).
++        pub const cluster_blocks: usize = 32768;
++
++        /// Whether `m` rows whose last row ends at `ends` take the cluster form.
++        pub fn clustered(m: usize, ends: usize) bool {
++            return m <= cluster_rows and ends / wt.index_ratio >= cluster_blocks;
++        }
++
++        /// `m` rows' selections from `scores` into the pass's id, count and flag rows.
++        pub fn run(self: anytype, m: usize, ends: usize, pos: u64, ids: u64, nkr: u64, spr: u64, nb: usize) !void {
++            var a: cuda.Args = .{};
++            a.add(self.seq.scores);
++            a.add(pos);
++            a.add(ids);
++            a.add(nkr);
++            a.add(spr);
++            a.add(wt.cint(nb));
++            a.add(wt.cint(wt.index_idw));
++            a.add(wt.cint(wt.index_top));
++            a.add(wt.cint(wt.index_ratio));
++            const rows: u32 = @intCast(m);
++            if (self.k.select_cl) |f| if (clustered(m, ends)) {
++                const cfg: cuda.launch.Config = .{ .grid = .{ .x = cluster, .y = rows }, .block = .{ .x = 1024 }, .cluster = .{ .x = cluster } };
++                return cuda.launch.launch(f, cfg, self.stream, &a);
++            };
++            try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = rows }, .block = .{ .x = 1024 } }, self.stream, &a);
++        }
++    };
++}
++
++test "the cluster form takes few rows over long contexts only" {
++    const sel = NS(flashnext_geom.qwen4_moe);
++    try @import("std").testing.expect(sel.clustered(1, 1_000_000));
++    try @import("std").testing.expect(sel.clustered(3, 4 * 32768));
++    try @import("std").testing.expect(!sel.clustered(3, 4 * 32768 - 1));
++    try @import("std").testing.expect(!sel.clustered(4, 1_000_000));
++}
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 473cd2949..372d13169 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -11,7 +11,7 @@ zig/kernels/cuda/experts_pack.cu	578e9a607f678f0547aaeb312d18252ea0608bad7fe71bb
+ zig/kernels/cuda/experts_prefill.cu	5f325dc6d8134624b30b5e99c5764f75beb3c344b5f949d38bfaa41bc8dfe5dc	raw
+ zig/kernels/cuda/experts_rows.cu	714b76ad72ff45715c5ebf6b57365f0f41789ad301871f07168a016412df13a7	raw
+ zig/kernels/cuda/flashnext_attn.cu	9731e39b67a8adb4a0a42222e9f888877932f2aa7108b1631ea61016083d3b71	raw
+-zig/kernels/cuda/flashnext_batch.cu	1b82ab23d10f59e35c854556466477afabe7794b3649ab4217c31e9ab287540f	raw
++zig/kernels/cuda/flashnext_batch.cu	014c557d0d7e07474631d31944fcf1120d89af63407dfdf0ab47ded5707dfb70	raw
+ zig/kernels/cuda/flashnext_gdn.cu	d00409f95b6503e23e62523ae06a70691d787545e9aa0c00669889fdf2538bc0	raw
+ zig/kernels/cuda/flashnext_hc.cu	57c02e3339fe45030c34093efbebb13e348c7874930b79cdf36cc7c4ac269a4f	raw	main 5c7cf5c117, d88c1ed57d (sum_rn and rms_scale shared; same SASS); recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
+ zig/kernels/cuda/flashnext_mtp.cu	a9c21f52cd00d9aa05e9cf1dae5b0168e5e48f87cb3a4a226221b89037acd6d9	raw	#2927, the MTP rows' row best split over 32 blocks a row (fn_row_best_max, fn_row_best_sum), fn_row_best's bits
+@@ -121,7 +121,7 @@ zig/src/cuda/tp_watch.zig	57e14efc796648a7d27649ac09ba1b6f93c42e1676815dbf080c58
+ zig/src/cuda/triton.zig	256323865c6a4676b8b75aae9e32d2d9732cf2623efedb9462cf6f95302c3e83	raw
+ zig/src/cuda/vit.zig	222f8151384518297c157e6dd270c04674ae288d8a180e5e1d117a5ce41c86ed	raw	#2239 (convCols, convFlatten and the head-64 full attention for Qwen3-ASR's audio tower; existing paths unchanged); #3790 (GLM-5.3-Flash's image tower uses the shared head-64 full attention); #4127: pointwiseGamma launches tf_vit_pointwise_gamma for Inkling 2's layer scale
+ zig/src/families/flashnext/cuda_attn.zig	99dfe79f919a8599490f1cdba0bec20d6e73ccbeafe26d5848419a465fdfa0d0	raw
+-zig/src/families/flashnext/cuda_batch.zig	c96380c3e76c9cd4362be18dfe7f32d7072dec8a164afe436256d5b1cb2a979f	raw	main 42ff6c510f (disk states keyed by the resolved prompt passes; serving unchanged); #XXXX: the scratch test's ceiling restated at the 3,072-row default, #3413 (TF_FLASHNEXT_READOUT_FUSED's prompt read-out; unchanged when unset); TF_FLASHNEXT_GDN_CHAIN_TPR's opt-in row dispatch; unset leaves the key unchanged; this change: a one-rank prompt chunk before the last that nothing taps skips its last layer's MLP stream and experts, which head(.none) never reads; outputs unchanged; MXFP8/NVFP4 dense, HC, lm_head, MTP, TP=2 cuts and per-part NVFP4 scales; recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
++zig/src/families/flashnext/cuda_batch.zig	0a911201598ea0cc1aa0c4c5d4027f3ac7e0746e94a0ae6f01109a918518f3e6	raw	main 42ff6c510f (disk states keyed by the resolved prompt passes; serving unchanged); #XXXX: the scratch test's ceiling restated at the 3,072-row default, #3413 (TF_FLASHNEXT_READOUT_FUSED's prompt read-out; unchanged when unset); TF_FLASHNEXT_GDN_CHAIN_TPR's opt-in row dispatch; unset leaves the key unchanged; this change: a one-rank prompt chunk before the last that nothing taps skips its last layer's MLP stream and experts, which head(.none) never reads; outputs unchanged; MXFP8/NVFP4 dense, HC, lm_head, MTP, TP=2 cuts and per-part NVFP4 scales; recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
+ zig/src/families/flashnext/cuda_batch_state.zig	f4c57bcddd70df4c33782d3626868a309729aaae71b8817d16c810fd735bffaf	raw	y and moe_f32 take one spare row for a --tp 2 prompt pass's padded rank block; replies unchanged; #XXXX: the default prompt chunk is 3,072 rows; the shared pass takes the pooled n-gram gather first (TF_FLASHNEXT_GATHER_EARLY); replies unchanged; y and moe_f32 take one spare row for a --tp 2 prompt pass's padded rank block; replies unchanged; #XXXX: the default prompt chunk is 3,072 rows; #3368 (the scratch sized by the checkpoint's slot count and shared width; default-shape replies unchanged); y and moe_f32 take one spare row for a --tp 2 prompt pass's padded rank block; replies unchanged; #XXXX: the default prompt chunk is 3,072 rows; the shared pass takes the pooled n-gram gather first (TF_FLASHNEXT_GATHER_EARLY); replies unchanged; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); hc_part holds a trainer's kept read-out (keep_rows)
+ zig/src/families/flashnext/cuda_collective.zig	04907adf596185d96e0336efbf882dd01112f7f7212bcba28534caf6fcdf7177	raw	adds sumBlock, the in-place FP32 reduce-scatter with sum's peer check, deadline and abort; no served change on its own; #2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #6490: direct RoCE gather and deterministic FP32 sum for TP=2
+ zig/src/families/flashnext/cuda_compare_main.zig	ade014dfec88f0b386076cdc093ea20710d7bf36c33ff566ca2caf472064695b	raw	main dfd9ac5ef4 (#2585: the TF_FLASHNEXT_* startup check), c274b45cc1 (the check through the flashnext module)
+@@ -139,7 +139,7 @@ zig/src/families/flashnext/cuda_lanes.zig	6b9139ddcb8deafe117d421b00f56fc6b82b1c
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	872c447f9dd2f0d0f61d55e9d9bb896e3fbaadc7279bf32cc9ef152fea45179a	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows()); #2763: carve disabled in the admission Rig
+ zig/src/families/flashnext/cuda_lanes_load.zig	0cd55420d9001031dc156e5d4ed1ccda626c539abcae0d4020035fd57196ea0a	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged); qwen4_moe: TFQ packs with MLX dense layers admitted beside ModelOpt NVFP4; recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	a0519ff41fcff0c7381c8accaf4d12ccbc92d1b111dcb4aa26779c7904434746	raw	#2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #2763: carve disabled in the restore host rig
+-zig/src/families/flashnext/cuda_launch.zig	cdfba307dba056b91ff7c0835293c263b9fe326e3d1a5ca42a7b8ae61aa902d6	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions; recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
++zig/src/families/flashnext/cuda_launch.zig	d9c58afbe927ecb183aea3e7d018e03091b2157447569e42958b24786c9486bd	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions; recipe DFlash2 port: a --drafter's taps and fallback, the n-gram read-ahead after the memory budget; replies unchanged
+ zig/src/families/flashnext/cuda_media.zig	e1001f633e0437b8acdb09c36b7ff8c13770630aa7777de04856c15f56d5dfda	raw
+ zig/src/families/flashnext/cuda_media_test.zig	df057c009d0b386c44d8aba2f9242e1beb5a3327a50f61cd1348b65e897fbc86	raw
+ zig/src/families/flashnext/cuda_mix.zig	248a2a86b3f377531f5b713c408ba99f73604510f4afe34ffae52615d5863c2c	raw
+-- 
+2.53.0
+
