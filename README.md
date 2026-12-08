@@ -26,13 +26,14 @@ Packs made before 9 December keep the layer-mixing matrices in bf16. They still 
 Settings in `scripts/config.sh` (override in `scripts/local.sh`): `SHAPE=long` (one conversation at 1M) or
 `SHAPE=agents` (eight at 128K each), `DRAFTER=1|dflash2|0`, `TABLE_WARM=1|0` (n-gram table read into RAM at start; on
 by default). `VISION=1` serves images and video; run `VISION=1 scripts/prepare.sh` once first so the video
-decoder is built, or the serve takes images only. `PROMPT_MMA=1` reads prompts on tensor cores, about 1.6x faster
-(2,552 against 1,615 tok/s on a 16K prompt), but replies may then differ between a resumed and a fresh request.
+decoder is built, or the serve takes images only. `PROMPT_MMA=1` reads prompts on tensor cores, 1.5-1.6x faster
+(2,552 against 1,615 tok/s on a 16K prompt), but replies then depend on how the prompt was read: at temperature 1 a
+resumed, concurrent or drafted request can differ from a fresh one.
 
 `DRAFTER=dflash2` is opt-in: RadixArk's DFlash2 drafter on one stream, the MTP head past one stream and for tool calls.
-It is 11-12 % faster on one stream (116 / 108 tok/s at temperature 0 / 1) and within 1 % of the MTP head at four and
-eight at temperature 0, but slower on prose.
-`start.sh` fetches it from the Hub on first use. Its repo has no licence, so it is not bundled here.
+On short prompts it is 11-12 % faster on one stream (116 / 108 tok/s at temperature 0 / 1), but slower on prose. Past
+one stream it hands over to the MTP head, so four and eight streams run at the MTP head's speed.
+`start.sh` fetches it from the Hub (Apache-2.0) on first use.
 
 ## Model
 
@@ -74,7 +75,11 @@ One conversation at the 1M window (`SHAPE=long`), 256-token replies, decode at t
 | 512K | 74.4 / 68.0 tok/s | 45.0 / 43.4 tok/s | 1233 tok/s |
 | 1M | 64.6 / 59.6 tok/s | 40.4 / 39.5 tok/s | 1031 tok/s |
 
-Short prompts, 16 coding and chat prompts in turn, temperature 0 / 1: 103.3 / 97.0 tok/s with the drafter, 55.6 / 54.7 plain.
+Each message extends the conversation, so from 256K on the prompt resumes from the cache and the reading column times
+only the new tokens.
+
+Short prompts, 16 coding and chat prompts in turn, temperature 0 / 1, prompt reading included: 103.3 / 97.0 tok/s with
+the drafter, 55.6 / 54.7 plain.
 
 Eight conversations at 128K each (`SHAPE=agents`), short prompts, total tok/s at temperature 0 / 1:
 
@@ -83,6 +88,8 @@ Eight conversations at 128K each (`SHAPE=agents`), short prompts, total tok/s at
 | 1 | 127.7 / 101.3 | 55.9 / 55.4 |
 | 4 | 180.3 / 168.4 | 130.2 / 131.5 |
 | 8 | 255.2 / 222.1 | 209.0 / 185.4 |
+
+The one-stream row times a single prompt, so it moves with that reply's length.
 
 ## Credits and licence
 

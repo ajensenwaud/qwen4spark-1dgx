@@ -49,7 +49,7 @@ if [[ "$VISION" == 1 ]] && ! ls "$TF_DIR"/zig-out/native/lib/libtfvideo* >/dev/n
   log "VISION=1 without the video decoder: images only (VISION=1 scripts/prepare.sh builds it)"
 fi
 if [[ "$DRAFTER" == dflash2 && ! -f "$DFLASH2_DIR/model.safetensors" ]]; then
-  log "fetching $DFLASH2_REPO at ${DFLASH2_REV:0:8} into $DFLASH2_DIR (no licence on the Hub: for your own use)"
+  log "fetching $DFLASH2_REPO at ${DFLASH2_REV:0:8} into $DFLASH2_DIR"
   scripts/fetch_hf_pinned.sh "$DFLASH2_REPO" "$DFLASH2_REV" "$DFLASH2_DIR" | tail -1 || die "the DFlash2 drafter did not download"
 fi
 # TensorFold main reads the tokenizer and chat template from the pack's root; packs made before 8 Dec hold them in

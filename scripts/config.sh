@@ -9,10 +9,10 @@ SRC_REV="c06f0c19d9411aba77f8d5948f69ae825c7161cb"
 MODELS_ROOT="${MODELS_ROOT:-$HOME/models}"
 SRC_DIR="${SRC_DIR:-$MODELS_ROOT/Qwen4-35B-A3B}"
 MODEL_DIR="${MODEL_DIR:-$MODELS_ROOT/Qwen4Spark-35B-A3B-TFQ}"   # the pack start.sh serves (scripts/make_pack.sh)
-# DRAFTER=dflash2 only: RadixArk's DFlash2 drafter, fetched from the Hub at this revision on the first such start. Its
-# repo has no licence, so this recipe never ships or mirrors it.
+# DRAFTER=dflash2 only: RadixArk's DFlash2 drafter (Apache-2.0), fetched from the Hub at this revision on the first
+# such start. The weights equal cb9d9b2's; this revision adds the licence.
 DFLASH2_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
-DFLASH2_REV="cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+DFLASH2_REV="e2d573467f835d61d460885e34eb2b0fdd52f187"
 DFLASH2_DIR="${DFLASH2_DIR:-$MODELS_ROOT/Qwen4-35B-A3B-Dflash2}"
 # The routed experts: TFQ5 4.5 bpw from the #6286 Ultra pack (only its moe_L*.tffp5 and pw_v5_tables.bin are used).
 EXPERTS_REPO="aakaashj/Qwen4-35B-A3B-TFQ-Ultra"
