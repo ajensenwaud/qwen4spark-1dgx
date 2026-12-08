@@ -1,0 +1,20 @@
+From b10fad699942b8edb6590d565752fc08d0a6de37 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 07:28:19 +1100
+Subject: [PATCH 04/25] changelog: #6544's line
+
+---
+ lines/6544.txt | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 lines/6544.txt
+
+diff --git a/lines/6544.txt b/lines/6544.txt
+new file mode 100644
+index 000000000..d5c7d16de
+--- /dev/null
++++ b/lines/6544.txt
+@@ -0,0 +1 @@
++- Flash Next CUDA: Qwen4-35B-A3B drafts with its embedded MTP head on one GPU, with drafted replies equal to plain ones; the fused DeltaNet kernels take the shape's head counts (#6544, refs #6281). Thanks to @francip.
+-- 
+2.53.0
+

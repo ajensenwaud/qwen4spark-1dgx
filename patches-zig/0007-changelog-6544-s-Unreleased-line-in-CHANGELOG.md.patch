@@ -1,0 +1,26 @@
+From e7cfe0dac296477048eff85fcd7db8dc537bf6cd Mon Sep 17 00:00:00 2001
+From: ashhart <71890694+ashhart@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 05:39:03 +0000
+Subject: [PATCH 07/25] changelog: #6544's Unreleased line in CHANGELOG.md
+
+The same text as lines/6544.txt.
+---
+ CHANGELOG.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index dd61790ae..c19c809bf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
+ 
+ ## Unreleased
+ 
++- Flash Next CUDA: Qwen4-35B-A3B drafts with its embedded MTP head on one GPU, with drafted replies equal to plain ones; the fused DeltaNet kernels take the shape's head counts (#6544), refs #6281. Thanks to @francip.
++
+ - GLM Metal: use MTLSharedEvent for paired expert transfers, eliminating CPU stalls between streams (#3293, fixes #3158). Thanks to @jcscocca.
+ 
+ - Flash Next on XPU: an opt-in DFlash2 drafter for Qwen4-35B-A3B (`--drafter DIR`, or `XPU_DRAFTER` for the `xpu-flashnext` runner) drafts in place of the MTP head at TP 1, 2 or 4, and `XPU_DFLASH2_TAP_MODE` (`mixed` by default, or `mean`) picks the target rows it reads. Without a drafter nothing changes. The drafter's weights stay BF16, so it runs only with the FP8 target; with a 4-bit target it is refused by name (`DrafterNeedsFp8Target`), not rounded to 4 bits (#6796). Thanks to @tolewis.
+-- 
+2.53.0
+

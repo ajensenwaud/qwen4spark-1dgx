@@ -1,0 +1,398 @@
+From 53610528806481dd23569df9e3d6f9c95778aea6 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:40:31 +1100
+Subject: [PATCH 24/25] contract: register the TFQ5 MoE gate/up split with two
+ controls
+
+---
+ zig/tests/cuda/contract_tfq5_moe_gu.zig       | 332 ++++++++++++++++++
+ zig/tests/cuda/contract_weight_only_suite.zig |   6 +
+ 2 files changed, 338 insertions(+)
+ create mode 100644 zig/tests/cuda/contract_tfq5_moe_gu.zig
+
+diff --git a/zig/tests/cuda/contract_tfq5_moe_gu.zig b/zig/tests/cuda/contract_tfq5_moe_gu.zig
+new file mode 100644
+index 000000000..4eff11784
+--- /dev/null
++++ b/zig/tests/cuda/contract_tfq5_moe_gu.zig
+@@ -0,0 +1,332 @@
++//! The opt-in TFQ5 MoE gate/up split (`tf_tfq5_moe_gu_part` + `tf_tfq5_moe_gu_finish`) under the contract on CUDA.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const check = @import("check.zig");
++const rig_ = @import("contract_rig.zig");
++
++const contract = core.contract;
++const c = contract.spec;
++const g = contract.gates;
++const tf5 = cuda.tfq5;
++const moe = tf5.moe_rt;
++const fmt = cuda.tfq3_format.tfq5;
++
++const experts = 8;
++const top = 8;
++/// GB10's SM count, so every device runs the split Qwen4-35B-A3B gets there.
++const sms = 48;
++const why = "K sums of decoded fp16 weights: no input makes them exact in fp32, so gate 4 proves fp16's miss alone";
++
++/// Each split's K sums, its two shuffle adds, up to 16 split adds, and both FWHT-128s.
++fn depth(s: c.Shape) usize {
++    return s.k + 48;
++}
++
++fn sh(rows: usize, n: usize, k: usize) c.Shape {
++    return .{ .rows = rows, .n = n, .k = k };
++}
++
++/// Qwen4-35B-A3B's experts (inter 512, hidden 2048) at 1-8 decode rows, and hidden sizes that split 2 and 4 ways.
++const served = [_]c.Shape{ sh(1, 512, 2048), sh(3, 512, 2048), sh(8, 512, 2048), sh(2, 512, 768), sh(5, 512, 2560) };
++
++pub const Control = enum { none, finish_drops_last, part_skips_block };
++
++pub fn spec(control: Control) c.Spec {
++    return .{
++        .name = switch (control) {
++            .none => "cuda tfq5 moe gate/up split tf_tfq5_moe_gu_part + tf_tfq5_moe_gu_finish (top-8, bf16)",
++            .finish_drops_last => "control: tfq5 moe gate/up finish that adds every split's partials but the last",
++            .part_skips_block => "control: tfq5 moe gate/up part whose splits each skip their last input block",
++        },
++        .accum = .f32,
++        .depth = depth,
++        .ops = 32,
++        .out = .bf16,
++        .tiles = .{ .{}, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 128, .step = 128, .min = 128 } },
++        .served = &served,
++        .sums = .{ .f16 = 4, .bf16 = 0, .exact = false, .why = why },
++    };
++}
++
++pub const Case = struct {
++    rig: rig_.Rig,
++    k5: *tf5.Kernels,
++    tables: *const tf5.UploadedTables,
++    control: Control = .none,
++    shape: c.Shape = undefined,
++    split: u32 = 1,
++    words: []u32 = &.{},
++    scales: []u16 = &.{},
++    su_sv: []u16 = &.{},
++    metas: [experts]fmt.ExpertMeta = undefined,
++    x: []u16 = &.{},
++    picks: []i32 = &.{},
++    layer: moe.MoeLayer = undefined,
++    xd: u64 = 0,
++    pd: u64 = 0,
++    out: u64 = 0,
++
++    pub fn deinit(self: *Case) void {
++        self.free();
++        self.rig.deinit();
++    }
++
++    fn free(self: *Case) void {
++        const a = self.rig.gpu.gpa;
++        a.free(self.words);
++        a.free(self.scales);
++        a.free(self.su_sv);
++        a.free(self.x);
++        a.free(self.picks);
++        self.words = &.{};
++        self.scales = &.{};
++        self.su_sv = &.{};
++        self.x = &.{};
++        self.picks = &.{};
++    }
++
++    pub fn kernel(self: *Case) g.Kernel {
++        return .{ .spec = spec(self.control), .ctx = self, .vt = &vt, .control = if (self.control == .none) null else .shapes };
++    }
++
++    pub const vt = g.hooks(Case);
++
++    fn half(v: f32) u16 {
++        return @bitCast(@as(f16, @floatCast(v)));
++    }
++
++    fn f(v: u16) f64 {
++        return @floatCast(@as(f16, @bitCast(v)));
++    }
++
++    /// Eight experts at mixed rates, odd ones sharing gate's su; stress: one weight, unit scales, one x a block.
++    pub fn prepare(self: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.n % 128 != 0 or shape.k % 128 != 0) return false;
++        const n: u32 = @intCast(shape.n);
++        const k: u32 = @intCast(shape.k);
++        const split = moe.guSplit(k, n, top, sms);
++        if (split < 2 or (self.control == .part_skips_block and k / 128 / split < 2)) return false;
++        self.free();
++        self.rig.reset();
++        self.shape = shape;
++        self.split = split;
++        const a = self.rig.gpu.gpa;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const rates = [experts]u32{ 10, 8, 4, 6, 10, 3, 9, 5 };
++        var nw: usize = 0;
++        for (rates) |r| nw += 2 * @as(usize, @intCast(try fmt.tensorU32Words(n, k, r)));
++        const nsc: usize = @intCast(fmt.matScales(n, k));
++        self.words = try a.alloc(u32, nw);
++        self.scales = try a.alloc(u16, 2 * experts * nsc);
++        self.su_sv = try a.alloc(u16, experts * 2 * (k + n));
++        self.x = try a.alloc(u16, shape.rows * shape.k);
++        self.picks = try a.alloc(i32, shape.rows * top);
++        const stress = fill == .stress;
++        if (stress) @memset(self.words, 0xffff_ffff) else for (self.words) |*v| v.* = rng.int(u32);
++        for (self.scales) |*v| v.* = if (stress) 0x3c00 else half(0.04 + rng.float(f32) * 0.16);
++        for (self.su_sv) |*v| v.* = if (stress) 0x3c00 else half(if (rng.boolean()) @as(f32, 1) else -1);
++        var wo: u64 = 0;
++        for (&self.metas, rates, 0..) |*m, r, e| {
++            const ws = try fmt.tensorU32Words(n, k, r);
++            const so: u32 = @intCast(2 * e * nsc);
++            const vo: u32 = @intCast(e * 2 * (k + n));
++            const up_su = if (e % 2 == 1) vo else vo + k + n;
++            m.* = std.mem.zeroes(fmt.ExpertMeta);
++            m.gate_word_off = wo;
++            m.up_word_off = wo + ws;
++            m.gate_sc_off = so;
++            m.up_sc_off = so + @as(u32, @intCast(nsc));
++            m.gate_su_off = vo;
++            m.gate_sv_off = vo + k;
++            m.up_su_off = up_su;
++            m.up_sv_off = vo + 2 * k + n;
++            m.gate_rate_x2 = r;
++            m.up_rate_x2 = r;
++            m.down_rate_x2 = r;
++            m.flags = 0x0F;
++            wo += 2 * ws;
++        }
++        if (stress) {
++            @memset(self.x, 0);
++            for (0..shape.rows * shape.k / 128) |b| self.x[b * 128] = c.toBf16(46336);
++        } else for (self.x) |*v| v.* = c.toBf16(rng.float(f32) * 2 - 1);
++        if (fill == .nonfinite and shape.rows > 2) {
++            self.x[shape.k + 3] = 0x7fc0;
++            self.x[2 * shape.k + 5] = 0x7f80;
++            self.x[2 * shape.k + 9] = 0xff80;
++        }
++        for (0..shape.rows) |r| {
++            const row = self.picks[r * top ..][0..top];
++            for (row, 0..) |*p, i| p.* = @intCast(i);
++            rng.shuffle(i32, row);
++        }
++        self.layer = .{
++            .words = try self.rig.input(std.mem.sliceAsBytes(self.words)),
++            .scales = try self.rig.input(std.mem.sliceAsBytes(self.scales)),
++            .su_sv = try self.rig.input(std.mem.sliceAsBytes(self.su_sv)),
++            .metas = try self.rig.input(std.mem.sliceAsBytes(&self.metas)),
++            .lut_fp16 = self.tables.lutFp16Ptr(),
++            .dims = k,
++            .inter = n,
++            .experts = experts,
++        };
++        self.xd = try self.rig.input(std.mem.sliceAsBytes(self.x));
++        self.pd = try self.rig.input(std.mem.sliceAsBytes(self.picks));
++        self.out = try self.rig.output(shape.rows * top * shape.n * 2);
++        return true;
++    }
++
++    /// The served launcher; a control runs the same two kernels with one planted fault in their arguments.
++    pub fn run(self: *Case) !void {
++        const s = self.shape;
++        const slots: u32 = @intCast(s.rows * top);
++        const l = self.layer;
++        if (self.control == .none) {
++            try moe.launchGuSplit(self.k5, self.rig.s, l, self.xd, s.k, self.pd, top, self.out, top, slots, self.split, .swiglu_plain, 0, 0, 0);
++            return self.rig.s.synchronize();
++        }
++        const gs = self.k5.gu_split.?;
++        const part = gs.part.ptr;
++        const skip = self.control == .part_skips_block;
++        var a: cuda.Args = .{};
++        inline for (.{ l.words, l.scales, l.su_sv, l.metas, l.lut_fp16, self.xd, self.pd, part }) |v| a.add(v);
++        a.add(if (skip) l.dims - 128 * self.split else l.dims);
++        inline for (.{ l.inter, l.experts, @as(u32, top), @as(u32, top), @as(u32, @intCast(s.k)), @as(u32, 0) }) |v| a.add(v);
++        try cuda.launch.launch(gs.part_fn, .{ .grid = .{ .x = l.inter >> 7, .y = slots, .z = self.split }, .block = .{ .x = 256 } }, self.rig.s, &a);
++        var b: cuda.Args = .{};
++        inline for (.{ l.su_sv, l.metas, self.pd, part, self.out }) |v| b.add(v);
++        inline for (.{ l.inter, l.experts, @as(u32, top), @as(u32, top) }) |v| b.add(v);
++        b.add(if (skip) self.split else self.split - 1);
++        b.add(@backingInt(fmt.MoeActMode.swiglu_plain));
++        inline for (.{ @as(f32, 0), @as(f32, 0), @as(u32, 0) }) |v| b.add(v);
++        try cuda.launch.launch(gs.finish_fn, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 32 } }, self.rig.s, &b);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn count(self: *Case) usize {
++        return self.shape.rows * top * self.shape.n;
++    }
++
++    /// One projection's decoded fp16 weights `[n, k]`, block scales applied, from main's TFQ5 tile layout.
++    fn weights(self: *Case, off: usize, sc_off: u32, rate: u32, wq: []f64) !void {
++        const n = self.shape.n;
++        const k = self.shape.k;
++        const rp = try fmt.rateParams(rate);
++        const pw = fmt.buildCanonicalPwV5();
++        var tile: [256]u16 = undefined;
++        for (0..n / 128) |br| for (0..k / 128) |bc| {
++            const sc = f(self.scales[sc_off + br * (k / 128) + bc]);
++            for (0..8) |tc8| for (0..8) |tr8| {
++                const at = off + (br * (k / 128) + bc) * rp.block128_words + (8 * tc8 + tr8) * rp.tile_words;
++                try fmt.decodeTileFp16Bits(self.words[at..][0..rp.tile_words], rate, &pw.lut_fp16, &tile);
++                for (0..16) |r| for (0..16) |q| {
++                    wq[(br * 128 + tr8 * 16 + r) * k + bc * 128 + tc8 * 16 + q] = f(tile[r * 16 + q]) * sc;
++                };
++            };
++        };
++    }
++
++    /// One projection of one row: y = sv * FWHT(W FWHT(su x)), its terms' magnitude, sums in `acc` when given.
++    fn project(self: *Case, wq: []const f64, xr: []f64, su: u32, sv: u32, row: usize, y: []f64, m: []f64, acc: ?c.Accum, order: g.Order) void {
++        const n = self.shape.n;
++        const k = self.shape.k;
++        for (0..k / 128) |b| {
++            const v: *[128]f64 = xr[b * 128 ..][0..128];
++            for (v, 0..) |*e, q| e.* = c.fromBf16(self.x[row * k + b * 128 + q]) * f(self.su_sv[su + b * 128 + q]);
++            fmt.fwht128(v);
++        }
++        var t: [8192]f64 = undefined;
++        for (0..n) |j| {
++            var abs: f64 = 0;
++            for (0..k) |q| {
++                t[q] = wq[j * k + q] * xr[q];
++                abs += @abs(t[q]);
++            }
++            y[j] = if (acc) |ac| contract.rows.sumIn(ac, order, t[0..k]) else blk: {
++                var sum: f64 = 0;
++                for (t[0..k]) |e| sum += e;
++                break :blk sum;
++            };
++            m[j] = abs;
++        }
++        for (0..n / 128) |b| {
++            fmt.fwht128(y[b * 128 ..][0..128]);
++            var s: f64 = 0;
++            for (m[b * 128 ..][0..128]) |e| s += e;
++            for (b * 128..b * 128 + 128) |j| m[j] = @abs(f(self.su_sv[sv + j])) * s / @sqrt(128.0);
++            for (b * 128..b * 128 + 128) |j| y[j] *= f(self.su_sv[sv + j]);
++        }
++    }
++
++    /// Float64 SwiGLU outputs and, to first order, their sums' magnitude through silu(g) * u.
++    fn outputs(self: *Case, want: []f64, mag: ?[]f64, acc: ?c.Accum, order: g.Order) !void {
++        const a = self.rig.gpu.gpa;
++        const n = self.shape.n;
++        const k = self.shape.k;
++        if (k > 8192) return error.Tfq5ContractShape;
++        const buf = try a.alloc(f64, 2 * n * k + k + 4 * n);
++        defer a.free(buf);
++        const wg = buf[0 .. n * k];
++        const wu = buf[n * k .. 2 * n * k];
++        const xr = buf[2 * n * k ..][0..k];
++        const at = 2 * n * k + k;
++        const gy = buf[at..][0..n];
++        const uy = buf[at + n ..][0..n];
++        const gm = buf[at + 2 * n ..][0..n];
++        const um = buf[at + 3 * n ..][0..n];
++        for (0..experts) |e| {
++            const m = self.metas[e];
++            try self.weights(@intCast(m.gate_word_off), m.gate_sc_off, m.gate_rate_x2, wg);
++            try self.weights(@intCast(m.up_word_off), m.up_sc_off, m.up_rate_x2, wu);
++            for (0..self.shape.rows) |r| for (0..top) |s| {
++                if (self.picks[r * top + s] != @as(i32, @intCast(e))) continue;
++                self.project(wg, xr, m.gate_su_off, m.gate_sv_off, r, gy, gm, acc, order);
++                self.project(wu, xr, m.up_su_off, m.up_sv_off, r, uy, um, acc, order);
++                const o = (r * top + s) * n;
++                for (0..n) |j| {
++                    const sig = 1.0 / (1.0 + @exp(-gy[j]));
++                    want[o + j] = gy[j] * sig * uy[j];
++                    if (mag) |mm| mm[o + j] = @abs(sig * (1.0 + gy[j] * (1.0 - sig)) * uy[j]) * gm[j] + @abs(gy[j] * sig) * um[j];
++                }
++            };
++        }
++    }
++
++    pub fn reference(self: *Case, want: []f64, mag: []f64) !void {
++        return self.outputs(want, mag, null, .sequential);
++    }
++
++    pub fn simulate(self: *Case, acc: c.Accum, order: g.Order, out: []f64) !void {
++        return self.outputs(out, null, acc, order);
++    }
++};
++
++/// The split at GB10's SM count, and two controls that each break one of its kernels at gate 3.
++pub const Set = struct {
++    k5: tf5.Kernels,
++    tables: tf5.UploadedTables,
++    cases: [3]Case = undefined,
++
++    pub fn create(a: std.mem.Allocator, gpu: check.Gpu, s: cuda.Stream, list: *std.ArrayList(g.Kernel)) !*Set {
++        const set = try a.create(Set);
++        errdefer a.destroy(set);
++        set.k5 = try tf5.Kernels.load(gpu.d);
++        errdefer set.k5.unload();
++        if (set.k5.gu_split == null) set.k5.gu_split = try moe.GuSplit.init(gpu.d, set.k5.mod);
++        set.k5.gu_split.?.sms = sms;
++        set.tables = try tf5.uploadCanonicalTables(gpu.d);
++        errdefer set.tables.deinit();
++        for (&set.cases, std.enums.values(Control)) |*cs, control| cs.* = .{ .rig = .{ .gpu = gpu, .s = s }, .k5 = &set.k5, .tables = &set.tables, .control = control };
++        for (&set.cases) |*cs| try list.append(a, cs.kernel());
++        return set;
++    }
++
++    pub fn destroy(set: *Set, a: std.mem.Allocator) void {
++        for (&set.cases) |*cs| cs.deinit();
++        set.tables.deinit();
++        set.k5.unload();
++        a.destroy(set);
++    }
++};
+diff --git a/zig/tests/cuda/contract_weight_only_suite.zig b/zig/tests/cuda/contract_weight_only_suite.zig
+index 852e2dd3b..dfb8533c4 100644
+--- a/zig/tests/cuda/contract_weight_only_suite.zig
++++ b/zig/tests/cuda/contract_weight_only_suite.zig
+@@ -13,6 +13,7 @@ const qsa_norm = @import("contract_qwen4_qsa_norm.zig");
+ const qsa_scores = @import("contract_qwen4_qsa_scores.zig");
+ const qsa_select = @import("contract_qwen4_qsa_select.zig");
+ const qsa_attn = @import("contract_qwen4_qsa_attn.zig");
++const tfq5_gu = @import("contract_tfq5_moe_gu.zig");
+ pub const Suite = struct {
+     pub fn create(a: std.mem.Allocator, gpu: check.Gpu, stream: cuda.Stream, out: *std.ArrayList(core.contract.gates.Kernel)) !*Suite {
+         const self = try a.create(Suite);
+@@ -36,6 +37,7 @@ pub const Suite = struct {
+     qsa_scores_suite: ?*qsa_scores.Suite = null,
+     qsa_select_suite: ?*qsa_select.Suite = null,
+     qsa_attn_suite: ?*qsa_attn.Suite = null,
++    tfq5_gu_set: ?*tfq5_gu.Set = null,
+     pub fn open(self: *Suite, a: std.mem.Allocator, gpu: check.Gpu, stream: cuda.Stream, out: *std.ArrayList(core.contract.gates.Kernel)) !void {
+         const exlr8 = try @import("contract_qwen4_exlr8.zig").Suite.create(a, gpu, stream, out);
+         errdefer exlr8.destroy(a);
+@@ -55,6 +57,8 @@ pub const Suite = struct {
+         errdefer selection.destroy(a);
+         const attention = try qsa_attn.Suite.create(a, gpu, stream, out);
+         errdefer attention.destroy(a);
++        const split = try tfq5_gu.Set.create(a, gpu, stream, out);
++        errdefer split.destroy(a);
+         try self.openImages(a, gpu, stream, cuda.kernels.qwen4_projection, cuda.kernels.qwen4_hc, out);
+         self.exlr8_suite = exlr8;
+         self.moe_suite = moe;
+@@ -65,6 +69,7 @@ pub const Suite = struct {
+         self.qsa_scores_suite = scores;
+         self.qsa_select_suite = selection;
+         self.qsa_attn_suite = attention;
++        self.tfq5_gu_set = split;
+     }
+     pub fn openImages(self: *Suite, a: std.mem.Allocator, gpu: check.Gpu, stream: cuda.Stream, projection: []const u8, activation: []const u8, out: *std.ArrayList(core.contract.gates.Kernel)) !void {
+         var weights = try probes.Kernels.load(gpu.d, projection, true);
+@@ -90,6 +95,7 @@ pub const Suite = struct {
+         if (self.qsa_scores_suite) |scores| scores.destroy(a);
+         if (self.qsa_select_suite) |selection| selection.destroy(a);
+         if (self.qsa_attn_suite) |attention| attention.destroy(a);
++        if (self.tfq5_gu_set) |split| split.destroy(a);
+         for (&self.cases) |*case| case.deinit();
+         for (&self.hc_cases) |*case| case.deinit();
+         for (&self.pointwise_cases) |*case| case.deinit();
+-- 
+2.53.0
+

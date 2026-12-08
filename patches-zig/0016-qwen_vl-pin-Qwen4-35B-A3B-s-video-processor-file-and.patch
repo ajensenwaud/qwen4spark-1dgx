@@ -1,0 +1,96 @@
+From 6887cd47dae8b2a25f9fa3b660ff80a759e83684 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:33:21 +1100
+Subject: [PATCH 16/25] qwen_vl: pin Qwen4-35B-A3B's video processor file and
+ log which bounds video uses
+
+---
+ zig/src/core/qwen_vl/config.zig               | 21 ++++++++++++++++
+ .../qwen4_35b_video_preprocessor_config.json  | 24 +++++++++++++++++++
+ zig/src/vision/qwen_cuda.zig                  |  8 ++++++-
+ 3 files changed, 52 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/core/qwen_vl/fixtures/qwen4_35b_video_preprocessor_config.json
+
+diff --git a/zig/src/core/qwen_vl/config.zig b/zig/src/core/qwen_vl/config.zig
+index de6aadc57..60dee8e57 100644
+--- a/zig/src/core/qwen_vl/config.zig
++++ b/zig/src/core/qwen_vl/config.zig
+@@ -252,3 +252,24 @@ test "the video processor's own pixel bounds apply to video alone" {
+     try std.testing.expectEqual(image_max, c.max_pixels);
+     try std.testing.expectError(error.VisionConfig, c.videoProcessor(a, "{\"patch_size\": 14}"));
+ }
++
++test "Qwen4-35B-A3B's published video processor file sets the video bounds" {
++    // RadixArk/Qwen4-35B-A3B-NVFP4@7d83fac3 and Qwen/Qwen4-35B-A3B@c06f0c19 ship these same bytes (git blob 99c30fc9)
++    const text = @embedFile("fixtures/qwen4_35b_video_preprocessor_config.json");
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
++    try std.testing.expectEqualStrings("c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a", &std.fmt.bytesToHex(digest, .lower));
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var c = (try Config.parse(a, sample_config, sample_preprocessor, null)).?;
++    try std.testing.expectEqual(@as(?u64, null), c.video_max_pixels);
++    try c.videoProcessor(a, text);
++    try std.testing.expectEqual(@as(u32, 16), c.patch);
++    try std.testing.expectEqual(@as(u32, 2), c.temporal);
++    try std.testing.expectEqual(@as(u32, 2), c.merge);
++    try std.testing.expectEqual(@as(?u64, 4096), c.video_min_pixels);
++    try std.testing.expectEqual(@as(?u64, 25165824), c.video_max_pixels);
++    try std.testing.expectEqual(@as(u64, 65536), c.min_pixels);
++    try std.testing.expectEqual(@as(u64, 16777216), c.max_pixels);
++}
+diff --git a/zig/src/core/qwen_vl/fixtures/qwen4_35b_video_preprocessor_config.json b/zig/src/core/qwen_vl/fixtures/qwen4_35b_video_preprocessor_config.json
+new file mode 100644
+index 000000000..99c30fc94
+--- /dev/null
++++ b/zig/src/core/qwen_vl/fixtures/qwen4_35b_video_preprocessor_config.json
+@@ -0,0 +1,24 @@
++{
++    "size": {
++        "longest_edge": 25165824,
++        "shortest_edge": 4096
++    },
++    "patch_size": 16,
++    "temporal_patch_size": 2,
++    "merge_size": 2,
++    "image_mean": [
++        0.5,
++        0.5,
++        0.5
++    ],
++    "image_std": [
++        0.5,
++        0.5,
++        0.5
++    ],
++    "processor_class": "Qwen4VLProcessor",
++    "video_processor_type": "Qwen3VLVideoProcessor",
++    "auto_map": {
++        "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
++    }
++}
+\ No newline at end of file
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index d99f676bd..0bf470f1c 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -106,8 +106,14 @@ pub const Settings = struct {
+         const parsed = vl.Config.parse(a, config, pre, proc) catch |e|
+             return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
+         var processor = parsed orelse return null;
+-        if (try readFile(a, io, dir, "video_preprocessor_config.json")) |text| processor.videoProcessor(a, text) catch |e|
++        const video = try readFile(a, io, dir, "video_preprocessor_config.json");
++        if (video) |text| processor.videoProcessor(a, text) catch |e|
+             return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
++        if (processor.video_token != null) std.log.info("vision: video frames take {s}: {d} to {d} pixels", .{
++            if (video != null) "video_preprocessor_config.json" else "the image processor's bounds",
++            processor.video_min_pixels orelse processor.min_pixels,
++            processor.video_max_pixels orelse processor.max_pixels,
++        });
+         return .{ .tower = try Config.of(gpa, processor, config), .processor = processor };
+     }
+ 
+-- 
+2.53.0
+

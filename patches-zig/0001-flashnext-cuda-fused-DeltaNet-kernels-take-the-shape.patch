@@ -1,0 +1,108 @@
+From 56a99eb3475e837ebe68ad3fe7256645084469f7 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 06:14:05 +1100
+Subject: [PATCH 01/25] flashnext cuda: fused DeltaNet kernels take the shape's
+ head counts
+
+fn_gdn_front, fn_gdn_fused and fn_gdn_chain_tpr still named Flash Next's
+16 key and 48 value heads, so the qwen4_moe images ran them at 48 heads
+and the forward returned NaN. Flash Next's images compile as before.
+
+Co-authored-by: Franci Penov <49422+francip@users.noreply.github.com>
+---
+ zig/kernels/cuda/flashnext_batch.cu      | 6 +++---
+ zig/kernels/cuda/flashnext_gdn_fused.cuh | 8 ++++----
+ zig/kernels/cuda/flashnext_gdn_tpr.cuh   | 6 +++---
+ zig/tests/fixtures/gradient-serving.tsv  | 2 +-
+ 4 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 1cb584e81..810532daf 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -126,7 +126,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    gdn_front<FLASHNEXT_NK, FLASHNEXT_NV, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
+@@ -139,12 +139,12 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+     gdn_front<NK, NV, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
+ }
+ 
+-// fn_gdn_front on one rank's 8 key and 24 value heads (a projection row 8,240 wide, 5,120 conv channels).
++// fn_gdn_front on one rank's half of the key and value heads.
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    gdn_front<FLASHNEXT_NK / 2, FLASHNEXT_NV / 2, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
+diff --git a/zig/kernels/cuda/flashnext_gdn_fused.cuh b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+index 97443c362..ced58e9e3 100644
+--- a/zig/kernels/cuda/flashnext_gdn_fused.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+@@ -241,17 +241,17 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused(
+         float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) {
+     // a pass without a mark inside (nearly all) runs the chain without the per-row check
+     if (cut0 == 0 && cut1 == 0)
+-        gdn_fused::run<16, 48, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
++        gdn_fused::run<FLASHNEXT_NK, FLASHNEXT_NV, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+     else
+-        gdn_fused::run<16, 48, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state);
++        gdn_fused::run<FLASHNEXT_NK, FLASHNEXT_NV, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state);
+ }
+ 
+-// fn_gdn_fused on one rank's 8 key and 24 value heads (8,240-wide projection rows, a 5,120-channel conv window).
++// fn_gdn_fused on one rank's half of the key and value heads.
+ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+         float* __restrict__ ys_out) {
+     // the marks run with whole heads only: a rank's half set never cuts
+-    gdn_fused::run<8, 24, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
++    gdn_fused::run<FLASHNEXT_NK / 2, FLASHNEXT_NV / 2, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+ }
+diff --git a/zig/kernels/cuda/flashnext_gdn_tpr.cuh b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+index 777d85678..af183cc23 100644
+--- a/zig/kernels/cuda/flashnext_gdn_tpr.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+@@ -118,12 +118,12 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr(const float* qn, const float* kn, const float* v,
+                                                                  const float* gb, const float* state_in, float* state_out,
+                                                                  int rows, float* ys_out) {
+-    gdn_tpr::chain<16, 48, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_tpr::chain<FLASHNEXT_NK, FLASHNEXT_NV, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+-// fn_gdn_chain_tpr on one rank's 8 key and 24 value heads.
++// fn_gdn_chain_tpr on one rank's half of the key and value heads.
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8(const float* qn, const float* kn, const float* v,
+                                                                     const float* gb, const float* state_in,
+                                                                     float* state_out, int rows, float* ys_out) {
+-    gdn_tpr::chain<8, 24, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_tpr::chain<FLASHNEXT_NK / 2, FLASHNEXT_NV / 2, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 1e5a2e586..d618bb8b9 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -11,7 +11,7 @@ zig/kernels/cuda/experts_pack.cu	578e9a607f678f0547aaeb312d18252ea0608bad7fe71bb
+ zig/kernels/cuda/experts_prefill.cu	5f325dc6d8134624b30b5e99c5764f75beb3c344b5f949d38bfaa41bc8dfe5dc	raw
+ zig/kernels/cuda/experts_rows.cu	714b76ad72ff45715c5ebf6b57365f0f41789ad301871f07168a016412df13a7	raw
+ zig/kernels/cuda/flashnext_attn.cu	9731e39b67a8adb4a0a42222e9f888877932f2aa7108b1631ea61016083d3b71	raw
+-zig/kernels/cuda/flashnext_batch.cu	11200ff64fb203104f1f0b63cfc047491ebae8ed0f2ad8212a16a3d0381592c3	raw
++zig/kernels/cuda/flashnext_batch.cu	74602e1a31c5b908b36230696978b5c64c9403b1e617a22616cd223a721d3e4b	raw
+ zig/kernels/cuda/flashnext_gdn.cu	d00409f95b6503e23e62523ae06a70691d787545e9aa0c00669889fdf2538bc0	raw
+ zig/kernels/cuda/flashnext_hc.cu	a9f009e846d31f391ddd553d894054dff30791e9126322c3f894b0be40b9a660	raw	main 5c7cf5c117, d88c1ed57d (sum_rn and rms_scale shared; same SASS)
+ zig/kernels/cuda/flashnext_mtp.cu	a9c21f52cd00d9aa05e9cf1dae5b0168e5e48f87cb3a4a226221b89037acd6d9	raw	#2927, the MTP rows' row best split over 32 blocks a row (fn_row_best_max, fn_row_best_sum), fn_row_best's bits
+-- 
+2.53.0
+

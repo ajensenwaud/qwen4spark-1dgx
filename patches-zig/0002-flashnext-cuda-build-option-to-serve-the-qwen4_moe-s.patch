@@ -1,0 +1,305 @@
+From 98fe4aa488b8eecc500323358c395c45402b34b8 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:51:52 +1100
+Subject: [PATCH 02/25] flashnext cuda: build option to serve the qwen4_moe
+ shape
+
+The CUDA registry opens every qwen4_exp checkpoint on Flash Next's own
+shape, so no Qwen4-35B-A3B checkpoint reaches the qwen4_moe namespace.
+-Dflashnext-qwen4-moe builds the lane backend over qwen4_moe instead.
+That build serves ModelOpt NVFP4 text on one GPU and refuses the rest.
+
+Co-authored-by: Franci Penov <49422+francip@users.noreply.github.com>
+---
+ zig/build/cuda_runtime.zig                    |   1 +
+ zig/build/options.zig                         |   9 ++
+ zig/src/cuda/kernels.zig                      |   2 +
+ .../families/flashnext/cuda_lanes_load.zig    |   4 +
+ zig/src/families/flashnext/cuda_launch.zig    | 118 +++++++++---------
+ zig/tests/fixtures/gradient-serving.tsv       |   6 +-
+ 6 files changed, 79 insertions(+), 61 deletions(-)
+
+diff --git a/zig/build/cuda_runtime.zig b/zig/build/cuda_runtime.zig
+index 6015fde71..1f6e10cba 100644
+--- a/zig/build/cuda_runtime.zig
++++ b/zig/build/cuda_runtime.zig
+@@ -13,6 +13,7 @@ pub fn kernelOptions(b: *std.Build, with_kernels: bool, built_sm: ?u32) *std.Bui
+ fn targetOptions(b: *std.Build, with_kernels: bool, built_sm: ?u32, sms: []const u32) *std.Build.Step.Options {
+     const options = b.addOptions();
+     options.addOption(bool, "with_kernels", with_kernels);
++    options.addOption(bool, "flashnext_qwen4_moe", @import("options.zig").flashnextQwen4Moe(b));
+     options.addOption(?u32, "built_sm", built_sm);
+     options.addOption([]const u32, "sms", if (built_sm) |sm| &.{sm} else sms);
+     return options;
+diff --git a/zig/build/options.zig b/zig/build/options.zig
+index e5db8a28d..0ad3ff2e2 100644
+--- a/zig/build/options.zig
++++ b/zig/build/options.zig
+@@ -63,3 +63,12 @@ pub fn tp(b: *std.Build) Tp {
+     };
+     return tp_options.?;
+ }
++
++var flashnext_qwen4_moe: ?bool = null;
++
++/// Read once: Flash Next's CUDA lane backend serves the qwen4_moe shape set in place of its own.
++pub fn flashnextQwen4Moe(b: *std.Build) bool {
++    if (flashnext_qwen4_moe) |on| return on;
++    flashnext_qwen4_moe = b.option(bool, "flashnext-qwen4-moe", "Serve the qwen4_moe shape on Flash Next's CUDA path") orelse false;
++    return flashnext_qwen4_moe.?;
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index efd806135..36c592fb8 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -11,6 +11,8 @@ fn Blob(comptime import_name: []const u8) type {
+ 
+ /// False in host-only builds (no nvcc, no prebuilt fatbins); every image is then empty.
+ pub const available = options.with_kernels;
++/// Whether Flash Next's lane backend serves the qwen4_moe shape set (-Dflashnext-qwen4-moe).
++pub const flashnext_qwen4_moe = options.flashnext_qwen4_moe;
+ /// The one SM (10 * major + minor) every image is built for (-Dgpu), or null for a build that holds several.
+ pub const built_sm: ?u32 = options.built_sm;
+ /// The embedded images' declared SASS capabilities; empty means unknown for a custom prebuilt bundle.
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 67d3e1278..78a53ea2d 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -30,6 +30,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
+             const checked = try config.read(gpa, io, dir);
+             const mode = checked.mode;
++            if (flashnext_geom.isQwen4Moe(S) and (mode != .modelopt or o.tp != 1 or o.vision != null or o.slide or captured != null)) {
++                std.log.err("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 text on one GPU with our own glue", .{});
++                return error.FlashNextQwen4MoeScope;
++            }
+             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {
+                 std.log.err("flashnext: config.json's num_experts_per_tok is {d}; a captured kernel set routes top-10 only", .{checked.widths.top_k});
+                 return error.FlashNextWidthsOnCapturedGlue;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index b8d282a47..ba0030af7 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -4,61 +4,63 @@ const flashnext_geom = @import("cuda_shape.zig");
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const aot = cuda.aot;
++/// The shape set the lane backend serves: Flash Next's, or qwen4_moe's in a -Dflashnext-qwen4-moe build.
++const served = if (cuda.kernels.flashnext_qwen4_moe) flashnext_geom.qwen4_moe else flashnext_geom.flashnext;
+ 
+ /// The TF_FLASHNEXT_* startup check; the tool mains take it here, as a file belongs to one module
+ pub const env_validate = @import("env_validate.zig");
+ pub const embed = @import("cuda_embed.zig");
+ pub const projection = @import("cuda_projection.zig");
+-pub const projection_load = @import("cuda_projection_load.zig").NS(flashnext_geom.flashnext);
+-pub const rank_engine = @import("cuda_rank_engine.zig").NS(flashnext_geom.flashnext);
+-pub const collective = @import("cuda_collective.zig").NS(flashnext_geom.flashnext);
++pub const projection_load = @import("cuda_projection_load.zig").NS(served);
++pub const rank_engine = @import("cuda_rank_engine.zig").NS(served);
++pub const collective = @import("cuda_collective.zig").NS(served);
+ pub const rank_wire = @import("cuda_rank_wire.zig");
+-pub const modelopt_experts = @import("cuda_modelopt_experts.zig").NS(flashnext_geom.flashnext);
++pub const modelopt_experts = @import("cuda_modelopt_experts.zig").NS(served);
+ /// The MoE pass's native routed experts (NVFP4, block FP8), whose FP8 call a device test takes.
+-pub const moe_native = @import("cuda_moe_native.zig").NS(flashnext_geom.flashnext);
++pub const moe_native = @import("cuda_moe_native.zig").NS(served);
+ /// A prompt pass's expert exchange at --tp 2, which the two-rank device test runs against the all-reduce.
+-pub const moe_exchange = @import("cuda_moe_exchange.zig").NS(flashnext_geom.flashnext);
++pub const moe_exchange = @import("cuda_moe_exchange.zig").NS(served);
+ pub const hc = @import("cuda_hc.zig");
+ pub const draft_affine = @import("cuda_draft_affine.zig");
+ pub const qmm = @import("cuda_qmm.zig");
+ /// The batched pass's and its prompt tiles' symbols and launch sizes, which the contract's tests launch.
+-pub const batch_state = @import("cuda_batch_state.zig").NS(flashnext_geom.flashnext);
+-pub const batch_gdn_lanes = @import("cuda_batch_gdn_lanes.zig").NS(flashnext_geom.flashnext);
++pub const batch_state = @import("cuda_batch_state.zig").NS(served);
++pub const batch_gdn_lanes = @import("cuda_batch_gdn_lanes.zig").NS(served);
+ pub const tile_kernels = @import("cuda_tile_kernels.zig");
+ /// The prompt tiles' launches, the fused BF16 read-out's among them, which flashnext-readout-fused compares.
+-pub const tiles = @import("cuda_tiles.zig").NS(flashnext_geom.flashnext);
++pub const tiles = @import("cuda_tiles.zig").NS(served);
+ pub const readout_fused = @import("readout_fused.zig");
+-pub const gdn = @import("cuda_gdn.zig").NS(flashnext_geom.flashnext);
++pub const gdn = @import("cuda_gdn.zig").NS(served);
+ pub const mlp = @import("cuda_mlp.zig");
+ pub const moe = @import("cuda_moe.zig");
+ pub const attn = @import("cuda_attn.zig");
+-pub const ple = @import("cuda_ple.zig").NS(flashnext_geom.flashnext);
+-pub const ple_check = @import("cuda_ple_check.zig").NS(flashnext_geom.flashnext);
++pub const ple = @import("cuda_ple.zig").NS(served);
++pub const ple_check = @import("cuda_ple_check.zig").NS(served);
+ pub const mix = @import("cuda_mix.zig");
+-pub const prompt = @import("cuda_prompt.zig").NS(flashnext_geom.flashnext);
++pub const prompt = @import("cuda_prompt.zig").NS(served);
+ /// The row-by-row reference path, for flashnext-prompt
+-pub const row_path = @import("cuda_rows.zig").NS(flashnext_geom.flashnext);
++pub const row_path = @import("cuda_rows.zig").NS(served);
+ /// The MTP head's drafts: its forward, the chain, the verify window's rows and their rollback
+-pub const mtp = @import("cuda_mtp.zig").NS(flashnext_geom.flashnext);
++pub const mtp = @import("cuda_mtp.zig").NS(served);
+ /// Each layer's Living Weights pocket in the forward
+-pub const pocket = @import("cuda_pocket.zig").NS(flashnext_geom.flashnext);
++pub const pocket = @import("cuda_pocket.zig").NS(served);
+ /// Living Weights' trainer over the batched pass
+-pub const train = @import("cuda_train.zig").NS(flashnext_geom.flashnext);
++pub const train = @import("cuda_train.zig").NS(served);
+ /// Decisions' label scores (the lanes backend's `score`)
+-pub const score = @import("cuda_score.zig").NS(flashnext_geom.flashnext);
+-pub const native = @import("cuda_lanes.zig").Namespace(flashnext_geom.flashnext, Tri);
+-/// Qwen4-35B-A3B (`qwen4_moe`): the lane namespace over the smaller shape, groundwork until its serving is wired.
++pub const score = @import("cuda_score.zig").NS(served);
++pub const native = @import("cuda_lanes.zig").Namespace(served, Tri);
++/// Qwen4-35B-A3B (`qwen4_moe`): the same lane backend over the smaller shape set.
+ pub const qwen4_moe_native = @import("cuda_lanes.zig").Namespace(flashnext_geom.qwen4_moe, Tri);
+ /// Our own glue kernels, which every launch takes when no captured set is loaded
+ pub const Glue = glue_.Glue;
+-pub const batch_lanes = @import("cuda_batch_lanes.zig").NS(flashnext_geom.flashnext);
++pub const batch_lanes = @import("cuda_batch_lanes.zig").NS(served);
+ /// A stream's caches through a page table, as the cache launches take them (TF_FLASHNEXT_KV_PAGES)
+ pub const Pg = glue_.Pg;
+ /// A layer's head geometry, which the attention launches take (the whole layer: Heads.full)
+-pub const Heads = @import("cuda_heads.zig").NS(flashnext_geom.flashnext).Heads;
++pub const Heads = @import("cuda_heads.zig").NS(served).Heads;
+ /// What one rank keeps of a layer under the head split, which the head split's device test cuts by
+-pub const heads_cut = @import("heads_cut.zig").NS(flashnext_geom.flashnext);
+-const glue_ = @import("cuda_glue.zig").NS(flashnext_geom.flashnext);
++pub const heads_cut = @import("heads_cut.zig").NS(served);
++const glue_ = @import("cuda_glue.zig").NS(served);
+ 
+ const p = aot.ptr;
+ 
+@@ -425,13 +427,13 @@ pub const Tri = struct {
+ 
+     /// moe._topk_rows: one program, the row's 10 experts and the shared expert.
+     pub fn topkRows(t: Tri, logits: u64, pick: u64, wts: u64) !void {
+-        try t.topkMany(logits, pick, wts, 1, @import("cuda_widths.zig").NS(flashnext_geom.flashnext).default.slots());
++        try t.topkMany(logits, pick, wts, 1, @import("cuda_widths.zig").NS(served).default.slots());
+     }
+ 
+     /// moe._topk_rows over `rows` rows of [rows, 513] logits: picks and weights [rows, slots]; a captured set takes 11.
+     pub fn topkMany(t: Tri, logits: u64, pick: u64, wts: u64, rows: usize, slots: usize) !void {
+         if (t.glue("_topk_rows")) |g| return g.topkMany(t.s, logits, pick, wts, rows, slots);
+-        if (slots != @import("cuda_widths.zig").NS(flashnext_geom.flashnext).default.slots()) return error.CapturedSetTopK;
++        if (slots != @import("cuda_widths.zig").NS(served).default.slots()) return error.CapturedSetTopK;
+         try t.run("_topk_rows", .{ u(rows), 1, 1 }, &.{
+             p("L", "*fp32", logits),
+             p("PICK", "*i32", pick),
+@@ -453,10 +455,10 @@ pub const Tri = struct {
+ };
+ 
+ test {
+-    _ = @import("cuda_split_lane_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_cap_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_mtp_graphs_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_graph_tail.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_split_lane_test.zig").NS(served);
++    _ = @import("cuda_cap_test.zig").NS(served);
++    _ = @import("cuda_mtp_graphs_test.zig").NS(served);
++    _ = @import("cuda_graph_tail.zig").NS(served);
+     _ = embed;
+     _ = hc;
+     _ = tiles;
+@@ -470,40 +472,40 @@ test {
+     _ = mix;
+     _ = prompt;
+     _ = prompt.batch;
+-    _ = @import("cuda_paging_batch_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_single_slice_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_batch_state_test.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_paging_batch_test.zig").NS(served);
++    _ = @import("cuda_single_slice_test.zig").NS(served);
++    _ = @import("cuda_batch_state_test.zig").NS(served);
+     _ = @import("cuda_nvfp4_tile.zig");
+-    _ = @import("cuda_sequence_completion_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_chunk.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_seq_bytes.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_sequence_completion_test.zig").NS(served);
++    _ = @import("cuda_chunk.zig").NS(served);
++    _ = @import("cuda_seq_bytes.zig").NS(served);
+     _ = mtp;
+     _ = native;
+-    _ = @import("cuda_snap.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_disk.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_pages.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_kv_lanes.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_carve.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_seq_parts_test.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_config.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_tfq3.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_lanes_explain.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_projection_load.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_rank_engine.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_rank_verify.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_round_graph.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_rank_memory.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_snap.zig").NS(served);
++    _ = @import("cuda_disk.zig").NS(served);
++    _ = @import("cuda_pages.zig").NS(served);
++    _ = @import("cuda_kv_lanes.zig").NS(served);
++    _ = @import("cuda_carve.zig").NS(served);
++    _ = @import("cuda_seq_parts_test.zig").NS(served);
++    _ = @import("cuda_config.zig").NS(served);
++    _ = @import("cuda_tfq3.zig").NS(served);
++    _ = @import("cuda_lanes_explain.zig").NS(served);
++    _ = @import("cuda_projection_load.zig").NS(served);
++    _ = @import("cuda_rank_engine.zig").NS(served);
++    _ = @import("cuda_rank_verify.zig").NS(served);
++    _ = @import("cuda_round_graph.zig").NS(served);
++    _ = @import("cuda_rank_memory.zig").NS(served);
+     _ = @import("cuda_rank_wire.zig");
+-    _ = @import("cuda_moe_exchange.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_modelopt_experts.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_modelopt_threads.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_moe_exchange.zig").NS(served);
++    _ = @import("cuda_modelopt_experts.zig").NS(served);
++    _ = @import("cuda_modelopt_threads.zig").NS(served);
+     _ = row_path;
+-    _ = @import("cuda_mtp_check.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_mtp_check.zig").NS(served);
+     _ = @import("cuda_draft_affine.zig");
+     _ = @import("cuda_head.zig");
+-    _ = @import("cuda_heads.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_batch_kernels.zig").NS(flashnext_geom.flashnext);
+-    _ = @import("cuda_mtp_draft.zig").NS(flashnext_geom.flashnext);
++    _ = @import("cuda_heads.zig").NS(served);
++    _ = @import("cuda_batch_kernels.zig").NS(served);
++    _ = @import("cuda_mtp_draft.zig").NS(served);
+     _ = fn_back;
+     _ = pocket;
+     _ = train;
+@@ -580,6 +582,6 @@ test "a captured entry takes the whole layer's heads only" {
+ }
+ 
+ test {
+-    _ = @import("cuda_score.zig").NS(flashnext_geom.flashnext).CapabilityCases(native.Cuda);
++    _ = @import("cuda_score.zig").NS(served).CapabilityCases(native.Cuda);
+     _ = @import("cuda_routed_plan_test.zig");
+ }
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index d618bb8b9..ca953eeff 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -99,7 +99,7 @@ zig/src/cuda/experts.zig	5d2cd5aa511b267f7a0800e0c3fd0bb7492ca0e50ed8558c0ee342f
+ zig/src/cuda/fp8.zig	a9caf312cb451dc95572b493e69ae211dd1e8b5be5b2c48cae3febd5d9327143	raw	series patches 65-pr-1024.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/graph.zig	17639aaef0298c934b3f5ad3511925169c096ae57ede8ebee655faa838844f7b	raw
+ zig/src/cuda/grouped.zig	85e19bd5e7322c384f94fb035250fb1785234217d67aa8d37a3d5409f58a5e26	raw	commits e1be0806d; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; #6277: warp-major plan_wm kernels
+-zig/src/cuda/kernels.zig	214dd43cebd3c7b7a42824c3f4190799c0b307ec56d43881e47ef78a24539127	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; #5202: the ernie5_5_head image registered; #4128: the inkling2_dspark image registered; #5087: the hy4_engram_fp8 image registered; #5442: the tfq4 image registered; #5301: the ernie5_5_mhc image registered; #5109: paged Hy4-flash MLA images registered; #5095: the hy4_index_paged image registered; TFQ5: tfq5 image registered; #2522: the ricursive_tp2 image registered; #2523: the ricursive_tp2_draft image registered; Kolibri 1.1 NVFP4: the nvfp4_round image registered; Kolibri 1.1 selection: the sparse_rows image registered; the qwen35_loop image, its host reference and launch signatures registered; #5796: sparse_pool image registered
++zig/src/cuda/kernels.zig	6398be906d9ffd5f3cee543cc2109d6de97dfd12c87ff88fbb06b00f5ce08a23	raw	main 42735f94f0 (#2335: the mla image registered), f35900e60c (#2709: the dots_mocr image registered), #1630 (the experts_bf16 image registered), #2914 (covers: the release SM check), #1631 (the nemo_audio image registered), #1767 (the idol image registered), (Hy4-flash images registered); #1295: the six Muse Spark images registered; #3413 (the flashnext_hcn image registered); #4125: the inkling2_attn and inkling2_pattn images registered; the hy4_engram image registered (#4004); #4126: the inkling2_ops and inkling2_rows images registered; #4127: the inkling2_experts and inkling2_vision images registered; Mini ModelOpt and loop-math images registered; #1858: the idol_decoder image registered; #2302: the ricursive and ricursive_prep images registered; #3615: the four zonos3 images registered; #1508: the lfm3 image registered; #5100: the hy4_hc and hy4_ihc_fused images registered; #5042: the experts_mxfp4 image registered; #5202: the ernie5_5_head image registered; #4128: the inkling2_dspark image registered; #5087: the hy4_engram_fp8 image registered; #5442: the tfq4 image registered; #5301: the ernie5_5_mhc image registered; #5109: paged Hy4-flash MLA images registered; #5095: the hy4_index_paged image registered; TFQ5: tfq5 image registered; #2522: the ricursive_tp2 image registered; #2523: the ricursive_tp2_draft image registered; Kolibri 1.1 NVFP4: the nvfp4_round image registered; Kolibri 1.1 selection: the sparse_rows image registered; the qwen35_loop image, its host reference and launch signatures registered; #5796: sparse_pool image registered
+ zig/src/cuda/launch.zig	9ec64848834d82ddcea85a6123e975c95a5ae2bf85c2a71772244794b0bcd705	raw	series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/memory.zig	c140f1700e0f257a3ac09b1bfaa4a0d704d1922ccbffc3d453d75be0fef4b617	raw	commits 5dcf77d7c, f630f1a90, e9bf05ffd, 881cccaa4, a34cb6ded; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate, this change (DeviceBuffer.allocVia allocates through a given hook; alloc is allocVia with the installed one, unchanged)
+ zig/src/cuda/modelopt.zig	648c9ba58197af0ce905f8792383502fc44a52c45d1413fe9e21d28d04c22253	raw
+@@ -137,9 +137,9 @@ zig/src/families/flashnext/cuda_images.zig	b8da4b77119f6202ff4412d67f5a5d4d6c157
+ zig/src/families/flashnext/cuda_images_test.zig	b28c1322854e6cb532a0233f22ac2fd457856b0bf8c7b2e0de607cb77ba7598e	raw	#3164 (resumed image rows tested); #2763: carve disabled in the existing image host rig
+ zig/src/families/flashnext/cuda_lanes.zig	1dc91b0f5dd6374a31d79ddb7892e80eb9f425f2e9f546d7ff5680bd54b48ab7	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); #2763: the loaded result reports first-window carved bytes; #3617 (proven message starts keep exact states by default; replies unchanged); #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	872c447f9dd2f0d0f61d55e9d9bb896e3fbaadc7279bf32cc9ef152fea45179a	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows()); #2763: carve disabled in the admission Rig
+-zig/src/families/flashnext/cuda_lanes_load.zig	c048303cacc8d4d032ffd5f50dbfa036c26b434462a06b2fd95f230b6ec541b4	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
++zig/src/families/flashnext/cuda_lanes_load.zig	ea47c7e57d4557808b949c03c39ba16c4ad95fb6ff31fae5a2bcfd2b4486f8ee	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	a0519ff41fcff0c7381c8accaf4d12ccbc92d1b111dcb4aa26779c7904434746	raw	#2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #2763: carve disabled in the restore host rig
+-zig/src/families/flashnext/cuda_launch.zig	0831c8f482053665b7009a24d0aa8523380c0896f67e35f4ce18be976f353ed6	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions
++zig/src/families/flashnext/cuda_launch.zig	bdf3be7c4771b520c216484627eba06d855737f6ecc79b8dd92526db61304b74	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions
+ zig/src/families/flashnext/cuda_media.zig	e1001f633e0437b8acdb09c36b7ff8c13770630aa7777de04856c15f56d5dfda	raw
+ zig/src/families/flashnext/cuda_media_test.zig	df057c009d0b386c44d8aba2f9242e1beb5a3327a50f61cd1348b65e897fbc86	raw
+ zig/src/families/flashnext/cuda_mix.zig	248a2a86b3f377531f5b713c408ba99f73604510f4afe34ffae52615d5863c2c	raw
+-- 
+2.53.0
+

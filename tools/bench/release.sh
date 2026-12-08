@@ -3,7 +3,7 @@
 #   SHAPE=long: one stream over the 16 bench prompts at temperature 0 and 1, then decode after a 128K, 256K, 512K and
 #   1M-token message at both temperatures (each message's cold prefill timed once);
 #   SHAPE=agents: 1, 4 and 8 streams on four prompts at both temperatures.
-# Drafted and concurrent replies are checked against solo ones. About 3.5 hours, most of it reading the long prompts.
+# Drafted and concurrent replies are checked against solo ones. About an hour, most of it reading the long prompts.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/config.sh

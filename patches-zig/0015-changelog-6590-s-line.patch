@@ -1,0 +1,20 @@
+From 98dcdf06a42d91bb0681c47050eaf6748ee2af3e Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:37:44 +1100
+Subject: [PATCH 15/25] changelog: #6590's line
+
+---
+ lines/6590.txt | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 lines/6590.txt
+
+diff --git a/lines/6590.txt b/lines/6590.txt
+new file mode 100644
+index 000000000..9031a628e
+--- /dev/null
++++ b/lines/6590.txt
+@@ -0,0 +1 @@
++- Flash Next CUDA: Qwen4-35B-A3B reads pictures and videos on one GPU with `--vision`, and Flash Next's CUDA engine reads videos (#6590, refs #6281).
+-- 
+2.53.0
+

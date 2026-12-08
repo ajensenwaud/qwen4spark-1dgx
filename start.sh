@@ -15,9 +15,11 @@ serve_cmd() {
     dflash2) serve+=" --drafter /drafter"; drafter="-v $DFLASH2_DIR:/drafter:ro" ;;
     *) serve+=" --no-drafts" ;;
   esac
+  [[ "$VISION" == 1 ]] && serve+=" --vision"
   echo "docker run -d --name $CONTAINER --gpus all --network host --ipc host" \
        "-e TENSORFOLD_MEMORY_RESERVE_GIB=$RESERVE_GIB -e TF_FLASHNEXT_DRAFTS=$DRAFTS -e TF_FLASHNEXT_DRAFTS_GREEDY=$DRAFTS" \
-       "-e TF_FLASHNEXT_TABLE_WARM=$TABLE_WARM ${CHUNK_SOLO:+-e TF_FLASHNEXT_CHUNK_SOLO=$CHUNK_SOLO}" \
+       "-e TF_FLASHNEXT_TABLE_WARM=$TABLE_WARM -e TF_CUDA_TFQ5_MOE_GU_SPLIT=$GU_SPLIT" \
+       "${CHUNK_SOLO:+-e TF_FLASHNEXT_CHUNK_SOLO=$CHUNK_SOLO}" \
        "-v $MODEL_DIR:/model:ro $drafter -v $TF_DIR/zig-out:/tf:ro" \
        "--entrypoint /tf/native/bin/tensorfold-native $IMAGE $serve"
 }
@@ -42,11 +44,18 @@ take_lock() {   # refuse a busy machine, else write the serve's lock
 [[ "${1:-}" == restart ]] && ./stop.sh
 [[ -x "$TF_DIR/zig-out/native/bin/tensorfold-native" ]] || die "no build in $TF_DIR: run scripts/prepare.sh"
 [[ -f "$MODEL_DIR/config.json" ]] || die "no pack in $MODEL_DIR: run scripts/make_pack.sh"
-[[ "$VISION" == 1 ]] && die "VISION=1: the Qwen4 35B build serves text only for now"
+if [[ "$VISION" == 1 ]] && ! ls "$TF_DIR"/zig-out/native/lib/libtfvideo* >/dev/null 2>&1; then
+  log "VISION=1 without the video decoder: images only (VISION=1 scripts/prepare.sh builds it)"
+fi
 if [[ "$DRAFTER" == dflash2 && ! -f "$DFLASH2_DIR/model.safetensors" ]]; then
   log "fetching $DFLASH2_REPO at ${DFLASH2_REV:0:8} into $DFLASH2_DIR (no licence on the Hub: for your own use)"
   scripts/fetch_hf_pinned.sh "$DFLASH2_REPO" "$DFLASH2_REV" "$DFLASH2_DIR" | tail -1 || die "the DFlash2 drafter did not download"
 fi
+# TensorFold main reads the tokenizer and chat template from the pack's root; packs made before 8 Dec hold them in
+# tokenizer-compat/ only, so link them there
+for f in tokenizer.json chat_template.jinja; do
+  [[ -e "$MODEL_DIR/$f" ]] || ln -s "tokenizer-compat/$f" "$MODEL_DIR/$f" || die "cannot link $f into $MODEL_DIR"
+done
 msg=$(take_lock) || die "$msg"
 # Cached files count against the engine's GPU memory budget on GB10: with tens of GB of checkpoints in page cache a 1M
 # window is refused although the memory is there. Drop the cached pages of every model folder first (no root needed).

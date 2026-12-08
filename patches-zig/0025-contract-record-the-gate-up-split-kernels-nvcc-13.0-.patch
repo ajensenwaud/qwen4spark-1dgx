@@ -1,0 +1,61 @@
+From 24d726fe093e4eb03bf31f24b9a9ec44163d5f19 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:21:31 +1100
+Subject: [PATCH 25/25] contract: record the gate/up split kernels' nvcc 13.0
+ and 13.3 limits
+
+---
+ .../core/contract/measurements/pending_133.zig   |  2 ++
+ zig/src/core/contract/registry_joins.zig         |  1 +
+ zig/src/core/contract/tfq5_moe_gu_records.zig    | 16 ++++++++++++++++
+ 3 files changed, 19 insertions(+)
+ create mode 100644 zig/src/core/contract/tfq5_moe_gu_records.zig
+
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index f9712ebbb..6808e2f38 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -137,4 +137,6 @@ pub const records = [_]Override{
+     .{ .name = "exl3_linear tf_exl3_group5_12_2_4", .usage = .{ .{ .regs = 194, .static = 128, .bound = 128 }, .{ .regs = 196, .static = 128, .bound = 128 }, .{ .regs = 196, .static = 128, .bound = 128 }, .{ .regs = 162, .static = 128, .bound = 128 }, .{ .regs = 162, .static = 128, .bound = 128 } } },
+     .{ .name = "exl3_linear tf_exl3_group5_12_2_8", .usage = .{ .{ .regs = 187, .static = 128, .bound = 256 }, .{ .regs = 187, .static = 128, .bound = 256 }, .{ .regs = 187, .static = 128, .bound = 256 }, .{ .regs = 155, .static = 128, .bound = 256 }, .{ .regs = 155, .static = 128, .bound = 256 } } },
+     .{ .name = "exl3_linear tf_exl3_rot_group5", .usage = .{ .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 24, .static = 0, .bound = 128 }, .{ .regs = 22, .static = 0, .bound = 128 }, .{ .regs = 22, .static = 0, .bound = 128 } } },
++    .{ .name = "tfq5 tf_tfq5_moe_gu_part", .usage = .{ .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 48, .static = 12288, .bound = 256 }, .{ .regs = 48, .static = 12288, .bound = 256 } } },
++    .{ .name = "tfq5 tf_tfq5_moe_gu_finish", .usage = .{ .{ .regs = 62, .static = 0, .bound = 32 }, .{ .regs = 64, .static = 0, .bound = 32 }, .{ .regs = 62, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 } } },
+ };
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index bdf83e903..2bb331d1e 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -6,6 +6,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
+     @import("glm_cuda_records.zig").cuda ++
+     @import("tfq3_records.zig").cuda ++
+     @import("tfq5_records.zig").cuda ++
++    @import("tfq5_moe_gu_records.zig").cuda ++
+     @import("registry_shared_attention.zig").records(registry.CudaRecord) ++
+     @import("sparse_attention_records.zig").cuda ++
+     @import("sparse_index_records.zig").cuda ++
+diff --git a/zig/src/core/contract/tfq5_moe_gu_records.zig b/zig/src/core/contract/tfq5_moe_gu_records.zig
+new file mode 100644
+index 000000000..bb108d913
+--- /dev/null
++++ b/zig/src/core/contract/tfq5_moe_gu_records.zig
+@@ -0,0 +1,16 @@
++//! TFQ5 MoE gate/up split launch geometry and nvcc 13.0's usage on sm_80/86/89/120/121; 13.3's is in pending_133.
++const reg = @import("registry.zig");
++const U = @FieldType(reg.CudaRecord, "usage");
++const measured = [_]struct { []const u8, u32, U }{
++    .{ "tf_tfq5_moe_gu_part", 256, .{ .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 128, .static = 12288, .bound = 256 }, .{ .regs = 48, .static = 12288, .bound = 256 }, .{ .regs = 48, .static = 12288, .bound = 256 } } },
++    .{ "tf_tfq5_moe_gu_finish", 32, .{ .{ .regs = 62, .static = 0, .bound = 32 }, .{ .regs = 64, .static = 0, .bound = 32 }, .{ .regs = 62, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 }, .{ .regs = 80, .static = 0, .bound = 32 } } },
++};
++pub const cuda = blk: {
++    var out: [measured.len]reg.CudaRecord = undefined;
++    for (measured, &out) |m, *r| r.* = .{
++        .launch = .{ .name = "tfq5 " ++ m[0], .symbol = m[0], .image = "tfq5", .threads = m[1], .min_sm = 80 },
++        .usage = m[2],
++        .later_pending = true,
++    };
++    break :blk out;
++};
+-- 
+2.53.0
+

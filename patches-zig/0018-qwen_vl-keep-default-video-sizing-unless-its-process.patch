@@ -1,0 +1,255 @@
+From 10aaa3506b3780899db9d51788027ddb98b139a5 Mon Sep 17 00:00:00 2001
+From: ashhart <71890694+ashhart@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:53:33 +0000
+Subject: [PATCH 18/25] qwen_vl: keep default video sizing unless its processor
+ opts in
+
+Keep ordinary tower settings reads to the image processor files. Only the Qwen4 shape selects the optional video processor, whose successful parse enables padded-frame sizing. Retain the published bounds, fixture and missing-file fallback.
+---
+ zig/build/cuda.zig                            |  3 +
+ zig/src/core/qwen_vl/config.zig               |  2 +
+ zig/src/core/qwen_vl/video.zig                | 27 ++++++++-
+ zig/src/families/flashnext/cuda_images.zig    |  2 +-
+ .../families/flashnext/cuda_lanes_bytes.zig   |  2 +-
+ .../families/flashnext/cuda_lanes_load.zig    |  2 +-
+ zig/src/vision/qwen_cuda.zig                  | 10 +++-
+ zig/src/vision/qwen_video_settings_test.zig   | 58 +++++++++++++++++++
+ zig/tests/fixtures/gradient-serving.tsv       |  4 +-
+ 9 files changed, 101 insertions(+), 9 deletions(-)
+ create mode 100644 zig/src/vision/qwen_video_settings_test.zig
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index f93ba99df..90f1c0229 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -318,6 +318,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+     const mods = familyWith(b, host, .ReleaseSafe, .debug, cuda, draft_ids);
+     @import("ernie5_5_cuda.zig").host(b, cuda, mods.core, mods.lanes, step);
+     exlr8_build.cudaContractHost(b, host, cuda, mods.core);
++    const video_settings = b.addRunArtifact(b.addTest(.{ .root_module = mods.qwen_vision, .filters = &.{"Qwen video settings:"} }));
++    b.step("test-qwen-video-settings-host", "Optional video processor reads preserve default callers").dependOn(&video_settings.step);
++    step.dependOn(&video_settings.step);
+     const tfq3_loader = b.createModule(.{
+         .root_source_file = b.path("zig/src/families/flashnext/cuda_tfq3.zig"),
+         .target = host,
+diff --git a/zig/src/core/qwen_vl/config.zig b/zig/src/core/qwen_vl/config.zig
+index 60dee8e57..d04b454b0 100644
+--- a/zig/src/core/qwen_vl/config.zig
++++ b/zig/src/core/qwen_vl/config.zig
+@@ -22,6 +22,7 @@ pub const Config = struct {
+     /// The video processor's own pixel bounds (video_preprocessor_config.json); null: the image processor's.
+     video_min_pixels: ?u64 = null,
+     video_max_pixels: ?u64 = null,
++    video_pad_frames: bool = false, // explicit video processor counts the repeated last frame
+     rescale: f64,
+     mean: [3]f32,
+     std: [3]f32,
+@@ -125,6 +126,7 @@ pub const Config = struct {
+             if (size.object.get("longest_edge")) |v| c.video_max_pixels = try positive(v);
+         };
+         if ((c.video_min_pixels orelse c.min_pixels) > (c.video_max_pixels orelse c.max_pixels)) return error.VisionConfig;
++        c.video_pad_frames = true;
+     }
+ 
+     /// One processor object's fields over the defaults; its patch geometry must be the tower's.
+diff --git a/zig/src/core/qwen_vl/video.zig b/zig/src/core/qwen_vl/video.zig
+index 7feefe11e..230f780b7 100644
+--- a/zig/src/core/qwen_vl/video.zig
++++ b/zig/src/core/qwen_vl/video.zig
+@@ -117,8 +117,8 @@ pub fn plan(a: std.mem.Allocator, s: Source, c: Config, max_tokens: u32, most: u
+     // a pair's token is `temporal` frames of factor x factor pixels: the budget caps the clip's pixels
+     const per_token: u64 = @as(u64, c.temporal) * c.factor() * c.factor();
+     const top = @min(c.video_max_pixels orelse c.max_pixels, @as(u64, max_tokens) * per_token);
+-    // the frames the tower reads: patchify repeats an odd count's last frame, so the bound counts it twice
+-    const read = 2 * ((indices.len + 1) / 2);
++    // an explicit video processor counts the repeated last frame; default callers keep the sampled count
++    const read = if (c.video_pad_frames) 2 * ((indices.len + 1) / 2) else indices.len;
+     const size = try smartResize(read, s.height, s.width, c.factor(), c.temporal, @min(c.video_min_pixels orelse c.min_pixels, top), top);
+     var distinct: std.ArrayList(u32) = .empty;
+     for (indices) |i| if (distinct.items.len == 0 or distinct.items[distinct.items.len - 1] != i) try distinct.append(a, i);
+@@ -228,3 +228,26 @@ test "an odd frame count is sized as the frames the tower reads, its last frame
+     try std.testing.expectEqual(@as(usize, 21), q.indices.len);
+     try std.testing.expectEqual([2]u32{ 480, 256 }, [2]u32{ q.h, q.w });
+ }
++
++test "default video sizing keeps the sampled count; explicit video processor retains padded sizing" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg = @import("config.zig");
++    var c = (try Config.parse(a, cfg.sample_config, cfg.sample_preprocessor, cfg.sample_processor)).?;
++    var ctx: u8 = 0;
++    const decode = struct {
++        fn unused(_: *anyopaque, _: []const u32, _: *Sink) anyerror!void {}
++    }.unused;
++    const source: Source = .{ .frames = 1816, .rate_num = 30000, .rate_den = 1001, .width = 273, .height = 480, .ctx = &ctx, .decode = decode };
++    const legacy = try plan(a, source, c, 16384, 768);
++    try std.testing.expectEqual(@as(usize, 121), legacy.indices.len);
++    try std.testing.expectEqual([2]u32{ 480, 288 }, [2]u32{ legacy.h, legacy.w });
++    const image = c.patches();
++    try c.videoProcessor(a, @embedFile("fixtures/qwen4_35b_video_preprocessor_config.json"));
++    try std.testing.expectEqual(image, c.patches());
++    const published = try plan(a, source, c, 16384, 768);
++    try std.testing.expectEqual(try smartResize(122, 480, 273, 32, 2, 4096, 25165824), [2]u32{ published.h, published.w });
++    const bounded = try plan(a, source, c, 8192, 768);
++    try std.testing.expectEqual([2]u32{ 480, 256 }, [2]u32{ bounded.h, bounded.w });
++}
+diff --git a/zig/src/families/flashnext/cuda_images.zig b/zig/src/families/flashnext/cuda_images.zig
+index ae45cf2ee..10263457a 100644
+--- a/zig/src/families/flashnext/cuda_images.zig
++++ b/zig/src/families/flashnext/cuda_images.zig
+@@ -36,7 +36,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             pool_paged: cuda.Function,
+             pub fn load(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, limits: Limits, rank: usize, prep: cuda.Function, pool: cuda.Function, prep_paged: cuda.Function, pool_paged: cuda.Function) !*Vision {
+                 try shared.media.checkLimits(limits);
+-                const settings = (try shared.Settings.read(a, io, dir)) orelse return error.NoVisionTower;
++                const settings = (try shared.Settings.readWithVideo(a, io, dir, flashnext_geom.isQwen4Moe(S))) orelse return error.NoVisionTower;
+                 const c = settings.tower;
+                 if (c.out_hidden != wt.dims) return error.BadVisionWidth;
+                 // the markers are distinct ids inside the language model's vocabulary
+diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+index 1ce801802..7057a840a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
++++ b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+@@ -77,7 +77,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, _: u32) !u64 {
+             if (rank != 0) return 0;
+             const v = @import("qwen_vision");
+-            const c = ((try v.Settings.read(a, io, dir)) orelse return 0).tower; // no tower: open refuses --vision by name
++            const c = ((try v.Settings.readWithVideo(a, io, dir, flashnext_geom.isQwen4Moe(S))) orelse return 0).tower; // no tower: open refuses --vision by name
+             return v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, v.max_patches);
+         }
+     };
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 35582267e..fc3d64290 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -15,7 +15,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             try @import("env_validate.zig").startup();
+             if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
+             // --vision on a checkpoint without a tower refuses by name (core's gate) before a stream or a weight loads
+-            if (o.vision != null) _ = try @import("engine_api").visionGate(true, try @import("qwen_vision").Settings.read(gpa, io, dir) != null);
++            if (o.vision != null) _ = try @import("engine_api").visionGate(true, try @import("qwen_vision").Settings.readWithVideo(gpa, io, dir, flashnext_geom.isQwen4Moe(S)) != null);
+             var load_cache = @import("core").checkpoint.cache.Load.begin(io, o.tp > 1);
+             defer load_cache.deinit();
+             const Cuda = F.Cuda;
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index 0bf470f1c..44f8fc2af 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -97,6 +97,11 @@ pub const Settings = struct {
+ 
+     /// config.json with its processor files in `dir`; null without config.json or a vision_config.
+     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !?Settings {
++        return readWithVideo(gpa, io, dir, false);
++    }
++
++    /// `read`, optionally taking the video processor file for callers that select its policy.
++    pub fn readWithVideo(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, video_processor: bool) !?Settings {
+         var arena = std.heap.ArenaAllocator.init(gpa);
+         defer arena.deinit();
+         const a = arena.allocator();
+@@ -106,10 +111,10 @@ pub const Settings = struct {
+         const parsed = vl.Config.parse(a, config, pre, proc) catch |e|
+             return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
+         var processor = parsed orelse return null;
+-        const video = try readFile(a, io, dir, "video_preprocessor_config.json");
++        const video = if (video_processor) try readFile(a, io, dir, "video_preprocessor_config.json") else null;
+         if (video) |text| processor.videoProcessor(a, text) catch |e|
+             return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
+-        if (processor.video_token != null) std.log.info("vision: video frames take {s}: {d} to {d} pixels", .{
++        if (video_processor and processor.video_token != null) std.log.info("vision: video frames take {s}: {d} to {d} pixels", .{
+             if (video != null) "video_preprocessor_config.json" else "the image processor's bounds",
+             processor.video_min_pixels orelse processor.min_pixels,
+             processor.video_max_pixels orelse processor.max_pixels,
+@@ -590,4 +595,5 @@ pub const completion = @import("qwen_completion.zig");
+ test {
+     _ = media;
+     _ = @import("qwen_cuda_test.zig");
++    _ = @import("qwen_video_settings_test.zig");
+ }
+diff --git a/zig/src/vision/qwen_video_settings_test.zig b/zig/src/vision/qwen_video_settings_test.zig
+new file mode 100644
+index 000000000..0f1377bc9
+--- /dev/null
++++ b/zig/src/vision/qwen_video_settings_test.zig
+@@ -0,0 +1,58 @@
++//! Default tower reads ignore the optional video processor; explicit callers validate and use it.
++const std = @import("std");
++const v = @import("qwen_cuda.zig");
++const cfg = @import("core").qwen_vl.config;
++const io = std.testing.io;
++const allocator = std.testing.allocator;
++
++fn fixture(tmp: std.testing.TmpDir) !void {
++    const config = try std.fmt.allocPrint(allocator, "{s}, \"text_config\": {{\"rope_parameters\": {{\"mrope_interleaved\": true, \"mrope_section\": [11,11,10]}}}}}}", .{cfg.sample_config[0 .. cfg.sample_config.len - 1]});
++    defer allocator.free(config);
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
++    try tmp.dir.writeFile(io, .{ .sub_path = "preprocessor_config.json", .data = cfg.sample_preprocessor });
++    try tmp.dir.writeFile(io, .{ .sub_path = "processor_config.json", .data = cfg.sample_processor });
++}
++
++fn directory(tmp: std.testing.TmpDir, buffer: *[96]u8) ![]const u8 {
++    return std.fmt.bufPrint(buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++}
++
++test "Qwen video settings: default reader never opens the optional processor" {
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try fixture(tmp);
++    var buffer: [96]u8 = undefined;
++    const path = try directory(tmp, &buffer);
++    const before = (try v.Settings.read(allocator, io, path)).?;
++    try tmp.dir.createDirPath(io, "video_preprocessor_config.json");
++    const blocked_file = (try v.Settings.read(allocator, io, path)).?;
++    try std.testing.expectEqual(before, blocked_file);
++    try tmp.dir.deleteDir(io, "video_preprocessor_config.json");
++    try tmp.dir.writeFile(io, .{ .sub_path = "video_preprocessor_config.json", .data = "not JSON" });
++    try std.testing.expectEqual(before, (try v.Settings.read(allocator, io, path)).?);
++}
++
++test "Qwen video settings: selected reader retains missing-file fallback, video bounds and invalid-file refusals" {
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try fixture(tmp);
++    var buffer: [96]u8 = undefined;
++    const path = try directory(tmp, &buffer);
++    const before = (try v.Settings.read(allocator, io, path)).?;
++    try std.testing.expectEqual(before, (try v.Settings.readWithVideo(allocator, io, path, true)).?);
++    const text = "{\"patch_size\":16,\"temporal_patch_size\":2,\"merge_size\":2,\"size\":{\"shortest_edge\":4096,\"longest_edge\":25165824}}";
++    try tmp.dir.writeFile(io, .{ .sub_path = "video_preprocessor_config.json", .data = text });
++    const selected = (try v.Settings.readWithVideo(allocator, io, path, true)).?;
++    try std.testing.expect(selected.processor.video_pad_frames);
++    try std.testing.expect(!before.processor.video_pad_frames);
++    try std.testing.expectEqual(@as(?u64, 4096), selected.processor.video_min_pixels);
++    try std.testing.expectEqual(@as(?u64, 25165824), selected.processor.video_max_pixels);
++    try std.testing.expectEqual(before.tower, selected.tower);
++    try std.testing.expectEqual(before.processor.patches(), selected.processor.patches());
++    try std.testing.expectEqual(before, (try v.Settings.readWithVideo(allocator, io, path, false)).?);
++    for ([_][]const u8{ "not JSON", "{\"patch_size\":14}" }) |bad| {
++        try tmp.dir.writeFile(io, .{ .sub_path = "video_preprocessor_config.json", .data = bad });
++        try std.testing.expectEqual(before, (try v.Settings.read(allocator, io, path)).?);
++        try std.testing.expectError(error.UnsupportedQwenVision, v.Settings.readWithVideo(allocator, io, path, true));
++    }
++}
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index cc22f0da8..2ab54e0b5 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -133,11 +133,11 @@ zig/src/families/flashnext/cuda_gdn.zig	da8d84be68319f1ce174db7a0eec73634bd76a04
+ zig/src/families/flashnext/cuda_glue.zig	f56e63b0218181b6044c2467af987daa6ae2973771eae86384df7e51acf3c0f4	raw	#3368 (topkMany takes the slot count; default-shape replies unchanged)
+ zig/src/families/flashnext/cuda_hc.zig	01f897ac65d6edd2cd6ac76d97cb4d96619c25ffa85bd619d6d76f4f465cda9a	raw
+ zig/src/families/flashnext/cuda_head.zig	eb82313638154215d96a12fa3a0c227375caf89d53fc73b59023818631319b5a	raw	#3749: TF_FLASHNEXT_SHARD_HEAD read through platform/environment.zig, blank as unset; #5188 (environment settings through the registry; accepted values and replies unchanged); #3512: Flash Next settings through platform/environment.zig, malformed text refused at startup; valid values keep their meaning
+-zig/src/families/flashnext/cuda_images.zig	f4d5df97f683f4e7ee7047d92ce458afafac28ebaa8e80a4aa78e83b68f87542	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
++zig/src/families/flashnext/cuda_images.zig	e92b4deb53e9ae9e586f3c684438be3feec133d93da55449385a85e713ac7635	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
+ zig/src/families/flashnext/cuda_images_test.zig	b28c1322854e6cb532a0233f22ac2fd457856b0bf8c7b2e0de607cb77ba7598e	raw	#3164 (resumed image rows tested); #2763: carve disabled in the existing image host rig
+ zig/src/families/flashnext/cuda_lanes.zig	1dc91b0f5dd6374a31d79ddb7892e80eb9f425f2e9f546d7ff5680bd54b48ab7	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); #2763: the loaded result reports first-window carved bytes; #3617 (proven message starts keep exact states by default; replies unchanged); #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	872c447f9dd2f0d0f61d55e9d9bb896e3fbaadc7279bf32cc9ef152fea45179a	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows()); #2763: carve disabled in the admission Rig
+-zig/src/families/flashnext/cuda_lanes_load.zig	c1f66b757e263abcf63f14748c28fed002828bae31aacedd97d170bcd9d53985	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
++zig/src/families/flashnext/cuda_lanes_load.zig	a7b4445a2d3e3f2a57ded24581811043a9461acd0cc83f49e9d72cc0fc173e39	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	a0519ff41fcff0c7381c8accaf4d12ccbc92d1b111dcb4aa26779c7904434746	raw	#2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #2763: carve disabled in the restore host rig
+ zig/src/families/flashnext/cuda_launch.zig	bdf3be7c4771b520c216484627eba06d855737f6ecc79b8dd92526db61304b74	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions
+ zig/src/families/flashnext/cuda_media.zig	e1001f633e0437b8acdb09c36b7ff8c13770630aa7777de04856c15f56d5dfda	raw
+-- 
+2.53.0
+

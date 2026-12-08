@@ -24,12 +24,15 @@ MLX_IMAGE="${MLX_IMAGE:-qwen4spark-mlx:bb22412}"  # docker/Dockerfile.mlx: the M
 SERVED_NAME="${SERVED_NAME:-Qwen4-35B-A3B}"
 
 # --- engine --------------------------------------------------------------------------------------------------------
-# The Flash Next CUDA path at the 35B shape (TensorFold #6337) with its embedded MTP drafter (kortexa-ai/TensorFold#1),
-# built for the 35B kernels. patches-zig/ lets that build load TFQ packs. Neither PR is in a release yet.
-TF_REPO="https://github.com/kortexa-ai/TensorFold"
-TF_COMMIT="${TF_COMMIT:-239f1cc891f779a075f7b43118fae14c55407156}"   # kortexa-ai/TensorFold#1, 4 Dec
-ZIG_TREE="${ZIG_TREE:-180db2cfec59a164cca792f810595e1375a2aad1}"                        # TF_COMMIT + patches-zig/ (git tree hash; prepare.sh checks it when set)
-TF_DIR="${TF_DIR:-$HOME/qwen4spark/tensorfold}" # the patched tree and its build (zig-out/)
+# TensorFold main with the Flash Next CUDA stack for Qwen4-35B-A3B (TensorFold #6281), none of it on main yet: #6737
+# (the 35B shape, with #6727) merged from its pull request, then patches-zig/: #6544 (MTP drafter) and #6590 (images and
+# video) carried onto main, the TFQ pack admission, the TFQ5 gate/up split, the exact TFQ5 prompt kernels and the
+# DFlash2 drafter (DRAFTER=dflash2).
+TF_REPO="https://github.com/ashhart/TensorFold"
+TF_COMMIT="${TF_COMMIT:-ebde15d1a062fd8ee7669f5c12d4120f17df2d09}"   # main, 8 Dec 02:32 UTC
+TF_MERGE="${TF_MERGE:-6737:3716cd127926b1395f6b0faf3921d3f9b40c196f}"  # PR:head merged onto TF_COMMIT first
+ZIG_TREE="${ZIG_TREE:-89aae9bd300261171a97a92f70b132e5588ce564}"                     # TF_COMMIT + TF_MERGE + patches-zig/ (git tree hash; prepare.sh checks it when set)
+TF_DIR="${TF_DIR:-$HOME/qwen4spark/tensorfold-main}" # the patched tree and its build (zig-out/)
 
 # --- images --------------------------------------------------------------------------------------------------------
 # CUDA 13.3 base: Mia's GLM-5.3 TensorFold image (NVIDIA PyTorch 26.07), pinned by digest, plus Zig 0.17.0.
@@ -48,11 +51,11 @@ esac
 DRAFTER="${DRAFTER:-1}"                       # 1: the checkpoint's MTP head; dflash2: RadixArk's DFlash2 on one stream,
                                               # the MTP head past one stream and for tool calls; 0: none
 DRAFTS="${DRAFTS:-2}"                         # MTP depth: tokens drafted a round
-TABLE_WARM="${TABLE_WARM:-1}"                 # 1: read the n-gram table into the page cache once the memory budget is
-                                              # read
+TABLE_WARM="${TABLE_WARM:-1}"                 # 1: read the n-gram table into the page cache once the weights are in
+GU_SPLIT="${GU_SPLIT:-1}"                     # 1: split the experts' gate/up over more blocks at one row (+10-14 % plain)
 CHUNK_SOLO="${CHUNK_SOLO:-}"                  # prompt rows a pass while no other stream decodes; empty: the engine's
                                               # default (8192 at SHAPE=long); 16384 costs 3-5 GiB for no gain
-VISION="${VISION:-0}"                         # images and video: not served by the 35B build yet
+VISION="${VISION:-0}"                         # 1: images and video (run scripts/prepare.sh with VISION=1 first for video)
 RESERVE_GIB="${RESERVE_GIB:-8}"               # memory left free for the OS; the rest after weights and streams is prompt cache
 MIN_FREE_GIB="${MIN_FREE_GIB:-100}"           # start.sh refuses a machine with less memory available than this
 GPU_LOCK="${GPU_LOCK:-qwen4spark/gpu.lock}"   # under $HOME; start.sh writes "serve qwen4spark" there

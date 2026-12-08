@@ -1,0 +1,329 @@
+From 51d1f51a6d1ff49dfebc4e7d0839e87892c9465a Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:52:30 +1100
+Subject: [PATCH 10/25] flashnext cuda: serve images and video on the qwen4_moe
+ shape
+
+Lift the text-only refusal for Qwen4-35B-A3B and let the shared Qwen-VL
+media plan take video frame pairs beside images, each kind within its
+own limits. The media kernels take every head count and width at run
+time, so no second compile is needed.
+---
+ zig/src/families/flashnext/cuda_images.zig    | 17 ++++-
+ .../families/flashnext/cuda_lanes_load.zig    |  6 +-
+ zig/src/families/flashnext/cuda_shape.zig     | 13 ++++
+ zig/src/native/cuda_vision_offer.zig          | 36 ++++++++++
+ zig/src/vision/qwen_cuda_media.zig            | 72 ++++++++++++++++---
+ zig/tests/fixtures/gradient-serving.tsv       |  4 +-
+ 6 files changed, 130 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_images.zig b/zig/src/families/flashnext/cuda_images.zig
+index 1730248dc..595dd7b46 100644
+--- a/zig/src/families/flashnext/cuda_images.zig
++++ b/zig/src/families/flashnext/cuda_images.zig
+@@ -10,8 +10,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         const wt = @import("cuda_prompt_wt.zig").NS(S);
+         const media = @import("cuda_media.zig").NS(S);
+         pub const Limits = shared.media.Limits;
++        pub const maxRows = shared.media.maxRows;
+         pub const Vision = struct {
+             pub const template_wraps = true;
++            /// Qwen's video groups put each pair's "<t seconds>" before its vision_start.
++            pub const video_time_first = true;
++            pub const video = core.qwen_vl.video;
+             a: std.mem.Allocator,
+             io: std.Io,
+             tower: ?*shared.Tower,
+@@ -21,6 +25,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             limits: Limits,
+             marks: struct { open: u32, image: u32, close: u32 },
+             mark_ids: [3]u32,
++            /// vision_start, video_pad, vision_end: set when the checkpoint names a video token and videos are on.
++            video_ids: ?[3]u32,
+             prep: cuda.Function,
+             pool: cuda.Function,
+             /// prep and pool through a stream's page table (TF_FLASHNEXT_KV_PAGES).
+@@ -49,7 +55,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 var module: ?cuda.Module = if (t == null) try cuda.Module.load(d, cuda.kernels.qwen_vision) else null;
+                 errdefer if (module) |*m| m.unload();
+                 const splice = try (if (t) |x| &x.mod else &module.?).function("tf_qv_splice");
+-                self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
++                self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .video_ids = if (c.video_token != null and limits.max_videos > 0) .{ c.vision_start, c.video_token.?, c.vision_end } else null, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
+                 return self;
+             }
+             fn encode(ptr: *anyopaque, pixels: []const f32, grids: []const shared.Grid, out: u64) anyerror!void {
+@@ -73,6 +79,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 const p = try settings.prepare(v.io, a, bytes, max_tokens);
+                 return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+             }
++            /// A video's sampled frames as pairs, each pair within one tower call's patches (the server's prepare).
++            pub fn prepareVideo(v: *const Vision, a: std.mem.Allocator, s: video.Source, max_tokens: u32, max_frames: u32) !video.Prepared {
++                const pairs = ((try video.sample(a, s, max_frames)).len + 1) / 2;
++                const per_pair = shared.max_patches / (v.processor.merge * v.processor.merge);
++                return video.prepare(a, s, v.processor, @intCast(@min(max_tokens, pairs * per_pair)), max_frames);
++            }
+             pub fn state(v: *Vision, ids: []const u32, images: []const @import("lanes").stream.Image, from: usize) !media.State {
+                 return .{ .image = try shared.media.Media.init(v.a, v.encoder, ids, images, v.limits, from), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged };
+             }
+@@ -82,7 +94,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             }
+             pub fn explain(err: anyerror) ?[]const u8 {
+                 return switch (err) {
+-                    error.BadImageLimits, error.BadImageCount => "image count or row budget exceeds the configured limits",
++                    error.BadImageLimits, error.BadImageCount => "image or video count or row budget exceeds the configured limits",
++                    error.QwenVideoUnsupported => "videos are off on this server",
+                     error.BadImageGrid, error.BadImagePatches, error.BadImagePlaceholders => "image rows do not match the prompt placeholders",
+                     error.NoVisionTower => @import("engine_api").visionWords("this Flash Next checkpoint", error.VisionWithoutTower),
+                     error.BadVisionWidth, error.UnsupportedQwenVision => "unsupported Flash Next Qwen-VL tower configuration",
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 78a53ea2d..35582267e 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -30,8 +30,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
+             const checked = try config.read(gpa, io, dir);
+             const mode = checked.mode;
+-            if (flashnext_geom.isQwen4Moe(S) and (mode != .modelopt or o.tp != 1 or o.vision != null or o.slide or captured != null)) {
+-                std.log.err("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 text on one GPU with our own glue", .{});
++            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(mode == .modelopt, o.tp, o.slide, captured != null)) {
++                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 on one GPU with our own glue", .{});
+                 return error.FlashNextQwen4MoeScope;
+             }
+             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {
+@@ -152,7 +152,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+                 stream_bytes += @import("cuda_loop_draft.zig").NS(S).Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
+             } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+-            if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").NS(S).dims * 2 + 16 * o.context;
++            if (o.vision) |v| stream_bytes += images.maxRows(v) * @import("cuda_prompt_wt.zig").NS(S).dims * 2 + 16 * o.context;
+             if (page_tokens > 0) {
+                 // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
+                 own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
+diff --git a/zig/src/families/flashnext/cuda_shape.zig b/zig/src/families/flashnext/cuda_shape.zig
+index 6d010d2c9..77e88c3d8 100644
+--- a/zig/src/families/flashnext/cuda_shape.zig
++++ b/zig/src/families/flashnext/cuda_shape.zig
+@@ -222,6 +222,11 @@ pub fn isQwen4Moe(s: Shape) bool {
+     return s.experts == qwen4_moe.experts and s.dims == qwen4_moe.dims;
+ }
+ 
++/// What the qwen4_moe shape serves: ModelOpt NVFP4 on one GPU with our own glue, text, images and video.
++pub fn qwen4MoeServes(modelopt: bool, tp: usize, slide: bool, captured: bool) bool {
++    return modelopt and tp == 1 and !slide and !captured;
++}
++
+ comptime {
+     flashnext.verify();
+     qwen4_moe.verify();
+@@ -265,3 +270,11 @@ test "hasFp8Export is true only for qwen4_moe" {
+     try std.testing.expect(!isQwen4Moe(flashnext));
+     try std.testing.expect(isQwen4Moe(qwen4_moe));
+ }
++
++test "qwen4MoeServes admits ModelOpt NVFP4 on one GPU, images included, and nothing else" {
++    try std.testing.expect(qwen4MoeServes(true, 1, false, false));
++    try std.testing.expect(!qwen4MoeServes(false, 1, false, false));
++    try std.testing.expect(!qwen4MoeServes(true, 2, false, false));
++    try std.testing.expect(!qwen4MoeServes(true, 1, true, false));
++    try std.testing.expect(!qwen4MoeServes(true, 1, false, true));
++}
+diff --git a/zig/src/native/cuda_vision_offer.zig b/zig/src/native/cuda_vision_offer.zig
+index 1e42b9e6d..bb8ba1c44 100644
+--- a/zig/src/native/cuda_vision_offer.zig
++++ b/zig/src/native/cuda_vision_offer.zig
+@@ -44,6 +44,8 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
+     }
+     if (comptime @hasDecl(T, "prepareVideo")) if (x.video_ids) |*vm| {
+         out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
++        // Qwen's groups: "<t seconds>" before the group's vision_start
++        if (comptime @hasDecl(T, "video_time_first")) out.video.?.time_first = vm[1];
+     };
+     return out;
+ }
+@@ -155,6 +157,40 @@ test "a tower whose template writes its own markers gets no wrapper; other tower
+     try std.testing.expectEqual(@as(u32, 2), offer(@as(?*Wraps, &own), null).?.image_token);
+ }
+ 
++test "a Qwen tower's video groups write each pair's time before the group" {
++    const Pair = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, hash: u64 };
++    const Qwen = struct {
++        pub const template_wraps = true;
++        pub const video_time_first = true;
++        pub const video = struct {
++            pub const Sink = struct {
++                pub fn take(_: *Sink, _: usize, _: []const u8, _: u32, _: u32, _: usize) !void {}
++            };
++            pub const Source = struct { frames: u64, rate_num: u64, rate_den: u64, width: u32, height: u32, ctx: *anyopaque, decode: *const fn (*anyopaque, []const u32, *Sink) anyerror!void };
++        };
++        marks: struct { open: u32 = 1, image: u32 = 2, close: u32 = 3 } = .{},
++        mark_ids: [3]u32 = .{ 1, 2, 3 },
++        video_ids: ?[3]u32 = .{ 1, 9, 3 },
++        limits: struct { image_tokens: u32 = 4, max_images: u32 = 2, video_tokens: u32 = 64, max_videos: u32 = 1, max_frames: u32 = 8 } = .{},
++        fn prepare(_: *@This(), _: Allocator, _: []const u8, _: u32) !api.PreparedImage {
++            return error.Unused;
++        }
++        pub fn prepareVideo(_: *const @This(), _: Allocator, _: video.Source, _: u32, _: u32) !struct { groups: []Pair, times: []f64 } {
++            return error.Unused;
++        }
++        fn explain(_: anyerror) ?[]const u8 {
++            return null;
++        }
++    };
++    var q: Qwen = .{};
++    const v = offer(@as(?*Qwen, &q), .{}).?.video.?;
++    try std.testing.expectEqual(@as(?u32, 9), v.time_first);
++    try std.testing.expectEqual(@as(u32, 9), v.video_token);
++    try std.testing.expectEqual(@as(u32, 64), v.video_tokens);
++    q.video_ids = null;
++    try std.testing.expect(offer(@as(?*Qwen, &q), .{}).?.video == null);
++}
++
+ test "actual offer prepares bounded video and plans mixed rows through the shared Vision owner" {
+     const Vision = nemotron.native.vision.Vision;
+     const Span = @typeInfo(@FieldType(Vision, "spans")).pointer.child;
+diff --git a/zig/src/vision/qwen_cuda_media.zig b/zig/src/vision/qwen_cuda_media.zig
+index f14722257..612aa3949 100644
+--- a/zig/src/vision/qwen_cuda_media.zig
++++ b/zig/src/vision/qwen_cuda_media.zig
+@@ -3,10 +3,21 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const vision = @import("qwen_cuda.zig");
+-pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
++/// A request's images, and its videos when the family reads them (0 videos: images only).
++pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
+ pub fn checkLimits(l: Limits) !void {
+     if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
+         return error.BadImageLimits;
++    if (l.video_tokens > 262144 or l.max_videos > 16 or l.max_frames > @import("core").qwen_vl.video.max_frames)
++        return error.BadImageLimits;
++}
++/// Spans a prompt may hold: its images, then a span for each pair of a video's frames.
++pub fn maxRuns(l: Limits) usize {
++    return l.max_images + @as(usize, l.max_videos) * ((l.max_frames + 1) / 2);
++}
++/// Rows a prompt may hold: its images' and its videos'.
++pub fn maxRows(l: Limits) usize {
++    return @as(usize, l.image_tokens) + l.video_tokens;
+ }
+ pub const Run = extern struct {
+     at: u32,
+@@ -28,17 +39,17 @@ pub const Plan = struct {
+     rows: usize,
+     pub fn init(a: std.mem.Allocator, n: usize, runs: []const Run, limits: Limits) !Plan {
+         try checkLimits(limits);
+-        if (n == 0 or n > std.math.maxInt(i32) / 3 or runs.len == 0 or runs.len > limits.max_images)
++        if (n == 0 or n > std.math.maxInt(i32) / 3 or runs.len == 0 or runs.len > maxRuns(limits))
+             return error.BadImageCount;
+         var end: usize = 0;
+         var rows: usize = 0;
+         for (runs) |r| {
+             if (r.gh == 0 or r.gw == 0 or r.gh > 4096 or r.gw > 4096 or r.gh % 2 != 0 or r.gw % 2 != 0 or
+-                r.patches() > vision.max_patches or r.tokens() > limits.image_tokens) return error.BadImageGrid;
++                r.patches() > vision.max_patches or r.tokens() > @max(limits.image_tokens, limits.video_tokens)) return error.BadImageGrid;
+             if (r.at == 0 or r.at <= end or r.at >= n or r.tokens() >= n - r.at) return error.BadImagePlaceholders;
+             end = r.at + r.tokens();
+             rows += r.tokens();
+-            if (rows > limits.image_tokens) return error.BadImageGrid;
++            if (rows > maxRows(limits)) return error.BadImageGrid;
+         }
+         const rr = try a.dupe(Run, runs);
+         errdefer a.free(rr);
+@@ -55,26 +66,39 @@ pub const Plan = struct {
+     }
+ };
+ 
++/// The plan for `images` in `ids`: each span all image tokens, or all video tokens (a pair of a video's frames).
+ pub fn placeholders(a: std.mem.Allocator, c: vision.Config, ids: []const u32, images: []const lanes.stream.Image, l: Limits) !Plan {
+     try checkLimits(l);
+-    if (images.len == 0 or images.len > l.max_images) return error.BadImageCount;
+-    var runs: [64]Run = undefined;
+-    for (images, 0..) |im, i| runs[i] = .{ .at = im.at, .gh = im.gh, .gw = im.gw };
+-    var p = try Plan.init(a, ids.len, runs[0..images.len], l);
++    if (images.len == 0 or images.len > maxRuns(l)) return error.BadImageCount;
++    const runs = try a.alloc(Run, images.len);
++    defer a.free(runs);
++    for (images, runs) |im, *r| r.* = .{ .at = im.at, .gh = im.gh, .gw = im.gw };
++    var p = try Plan.init(a, ids.len, runs, l);
+     errdefer p.deinit();
++    const video = if (l.max_videos > 0) c.video_token else null;
+     var j: usize = 0;
++    var pictures: usize = 0;
++    var picture_rows: usize = 0;
++    var video_rows: usize = 0;
+     for (ids, 0..) |id, at| {
+-        if (c.video_token) |video| if (id == video) return error.QwenVideoUnsupported;
++        if (c.video_token) |v| if (id == v and video == null) return error.QwenVideoUnsupported;
+         if (j < p.runs.len and at == p.runs[j].at) {
+             const r = p.runs[j];
+             const im = images[j];
+             if (im.tokens != r.tokens() or im.pixels.len != r.patches() * vision.patch_width) return error.BadImagePatches;
+             if (ids[at - 1] != c.vision_start or ids[at + r.tokens()] != c.vision_end) return error.BadImagePlaceholders;
+-            for (ids[at..][0..r.tokens()]) |x| if (x != c.image_token) return error.BadImagePlaceholders;
++            const mark = if (video != null and id == video.?) video.? else c.image_token;
++            for (ids[at..][0..r.tokens()]) |x| if (x != mark) return error.BadImagePlaceholders;
++            if (mark == c.image_token) {
++                pictures += 1;
++                picture_rows += r.tokens();
++            } else video_rows += r.tokens();
+             j += 1;
+         }
+-        if (id == c.image_token and p.src[at] < 0) return error.BadImagePlaceholders;
++        if ((id == c.image_token or (video != null and id == video.?)) and p.src[at] < 0) return error.BadImagePlaceholders;
+     }
++    if (pictures > l.max_images) return error.BadImageCount;
++    if (picture_rows > l.image_tokens or video_rows > l.video_tokens) return error.BadImageGrid;
+     return p;
+ }
+ 
+@@ -203,3 +227,29 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
+     try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_images = 65 }));
+     try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 4097 }));
+ }
++
++test "placeholders take video pairs beside images within each kind's limits, and refuse videos when they are off" {
++    const a = std.testing.allocator;
++    const c: vision.Config = .{ .hidden = 1152, .heads = 16, .depth = 27, .intermediate = 4304, .out_hidden = 2048, .image_token = 50, .video_token = 51, .vision_start = 52, .vision_end = 53 };
++    const wide = try a.alloc(f32, 8 * vision.patch_width);
++    defer a.free(wide);
++    @memset(wide, 0);
++    const px = wide[0 .. 4 * vision.patch_width];
++    // one image at 1, then one video pair at 4: each span is one token between its markers
++    const ids = [_]u32{ 52, 50, 53, 52, 51, 53, 7 };
++    const both = [_]lanes.stream.Image{ .{ .pixels = px, .gh = 2, .gw = 2, .at = 1, .tokens = 1 }, .{ .pixels = px, .gh = 2, .gw = 2, .at = 4, .tokens = 1 } };
++    const on: Limits = .{ .image_tokens = 1, .max_images = 1, .video_tokens = 1, .max_videos = 1, .max_frames = 2 };
++    var p = try placeholders(a, c, &ids, &both, on);
++    defer p.deinit();
++    try std.testing.expectEqualSlices(i32, &.{ -1, 0, -1, -1, 1, -1, -1 }, p.src);
++    try std.testing.expectError(error.QwenVideoUnsupported, placeholders(a, c, &ids, &both, .{ .image_tokens = 2, .max_images = 2 }));
++    try std.testing.expectError(error.BadImageGrid, placeholders(a, c, &ids, &both, .{ .image_tokens = 1, .max_images = 1, .video_tokens = 0, .max_videos = 1, .max_frames = 2 }));
++    const two = [_]u32{ 52, 50, 53, 52, 50, 53, 7 };
++    try std.testing.expectError(error.BadImageCount, placeholders(a, c, &two, &both, on));
++    // a span mixing image and video tokens
++    const mixed = [_]lanes.stream.Image{.{ .pixels = wide, .gh = 2, .gw = 4, .at = 1, .tokens = 2 }};
++    const roomy: Limits = .{ .image_tokens = 2, .max_images = 1, .video_tokens = 2, .max_videos = 1, .max_frames = 2 };
++    try std.testing.expectError(error.BadImagePlaceholders, placeholders(a, c, &.{ 52, 50, 51, 53, 7 }, &mixed, roomy));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_videos = 17 }));
++    try std.testing.expectEqual(@as(usize, 2), maxRuns(on));
++}
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 1b98d0907..9f4390cc8 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -133,11 +133,11 @@ zig/src/families/flashnext/cuda_gdn.zig	da8d84be68319f1ce174db7a0eec73634bd76a04
+ zig/src/families/flashnext/cuda_glue.zig	f56e63b0218181b6044c2467af987daa6ae2973771eae86384df7e51acf3c0f4	raw	#3368 (topkMany takes the slot count; default-shape replies unchanged)
+ zig/src/families/flashnext/cuda_hc.zig	01f897ac65d6edd2cd6ac76d97cb4d96619c25ffa85bd619d6d76f4f465cda9a	raw
+ zig/src/families/flashnext/cuda_head.zig	eb82313638154215d96a12fa3a0c227375caf89d53fc73b59023818631319b5a	raw	#3749: TF_FLASHNEXT_SHARD_HEAD read through platform/environment.zig, blank as unset; #5188 (environment settings through the registry; accepted values and replies unchanged); #3512: Flash Next settings through platform/environment.zig, malformed text refused at startup; valid values keep their meaning
+-zig/src/families/flashnext/cuda_images.zig	b8da4b77119f6202ff4412d67f5a5d4d6c157fa3b28794bdb3bfd10ee8efafa3	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
++zig/src/families/flashnext/cuda_images.zig	d55f6496a05ab8b9b11f55da460e43d4d26aeface950c11c1f99721f1f8b5d3b	raw	#3164 (a resumed prompt sends only the images past its kept state); #3164 (a resumed prompt sends only the images past its kept state); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged
+ zig/src/families/flashnext/cuda_images_test.zig	b28c1322854e6cb532a0233f22ac2fd457856b0bf8c7b2e0de607cb77ba7598e	raw	#3164 (resumed image rows tested); #2763: carve disabled in the existing image host rig
+ zig/src/families/flashnext/cuda_lanes.zig	1dc91b0f5dd6374a31d79ddb7892e80eb9f425f2e9f546d7ff5680bd54b48ab7	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); #2763: the loaded result reports first-window carved bytes; #3617 (proven message starts keep exact states by default; replies unchanged); #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	872c447f9dd2f0d0f61d55e9d9bb896e3fbaadc7279bf32cc9ef152fea45179a	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows()); #2763: carve disabled in the admission Rig
+-zig/src/families/flashnext/cuda_lanes_load.zig	ea47c7e57d4557808b949c03c39ba16c4ad95fb6ff31fae5a2bcfd2b4486f8ee	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
++zig/src/families/flashnext/cuda_lanes_load.zig	c1f66b757e263abcf63f14748c28fed002828bae31aacedd97d170bcd9d53985	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	a0519ff41fcff0c7381c8accaf4d12ccbc92d1b111dcb4aa26779c7904434746	raw	#2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #2763: carve disabled in the restore host rig
+ zig/src/families/flashnext/cuda_launch.zig	bdf3be7c4771b520c216484627eba06d855737f6ecc79b8dd92526db61304b74	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions
+ zig/src/families/flashnext/cuda_media.zig	e1001f633e0437b8acdb09c36b7ff8c13770630aa7777de04856c15f56d5dfda	raw
+-- 
+2.53.0
+

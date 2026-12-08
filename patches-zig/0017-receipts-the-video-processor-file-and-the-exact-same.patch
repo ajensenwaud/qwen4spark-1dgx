@@ -1,0 +1,1178 @@
+From e6c6136fea9e08796a37d6a091a9597a73284feb Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:54:30 +1100
+Subject: [PATCH 17/25] receipts: the video processor file and the exact
+ same-model checks
+
+---
+ docs/receipts/qwen4-35b-vision/README.md      |   5 +
+ .../exactness/drafted-plain.json              | 258 ++++++++++++++++++
+ .../qwen4-35b-vision/exactness/drafted.json   | 258 ++++++++++++++++++
+ .../qwen4-35b-vision/exactness/fresh.json     |  42 +++
+ .../qwen4-35b-vision/exactness/resumed.json   |  42 +++
+ .../exactness/text-novision.json              | 194 +++++++++++++
+ .../exactness/text-vision.json                | 194 +++++++++++++
+ .../qwen4-35b-vision/exactness/together.json  |  74 +++++
+ .../qwen4-35b-vision/video-processor.json     |  19 ++
+ 9 files changed, 1086 insertions(+)
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/drafted-plain.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/drafted.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/fresh.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/resumed.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/text-novision.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/text-vision.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/exactness/together.json
+ create mode 100644 docs/receipts/qwen4-35b-vision/video-processor.json
+
+diff --git a/docs/receipts/qwen4-35b-vision/README.md b/docs/receipts/qwen4-35b-vision/README.md
+index 7412b9995..73e248b0e 100644
+--- a/docs/receipts/qwen4-35b-vision/README.md
++++ b/docs/receipts/qwen4-35b-vision/README.md
+@@ -6,3 +6,8 @@
+   prompt's token count and SHA-256, the 32-token greedy reply and the SHA-256 of every reply prefix.
+ - `reference-prompt-ids.json`: the reference's prompt token ids for every picture, video and text prompt.
+ - `reference-top32/`: the reference's top-32 log-probabilities at each reply position, one `.npz` a prompt.
++- `video-processor.json`: the published `video_preprocessor_config.json` the server reads: both repositories and
++  revisions, its SHA-256 and git blob, the fields it checks and the startup log line that names the file.
++- `exactness/`: token SHA-256s from the served checks on one GB10: drafted against `"draft": false` and a
++  `--no-drafts` serve, four requests at once against each alone, conversations resumed from the prompt cache against
++  a serve with the cache off, and text replies with `--vision` on and off.
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/drafted-plain.json b/docs/receipts/qwen4-35b-vision/exactness/drafted-plain.json
+new file mode 100644
+index 000000000..865e345bb
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/drafted-plain.json
+@@ -0,0 +1,258 @@
++[
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 0.0,
++  "drafted": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "draft_false": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.355063438415527,
++   3.8662972450256348
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 1.0,
++  "drafted": "780d591429cedc3d7c41e16c29c689cee06be320735d0688e34f7cac799e19b8",
++  "draft_false": "780d591429cedc3d7c41e16c29c689cee06be320735d0688e34f7cac799e19b8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   3.9518673419952393,
++   3.9348580837249756
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p2_baskets.png",
++  "temperature": 0.0,
++  "drafted": "b819f4c2d94aec597eacc558c28de905c577133b57c16d2fec0248e974c074ae",
++  "draft_false": "b819f4c2d94aec597eacc558c28de905c577133b57c16d2fec0248e974c074ae",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.743909120559692,
++   3.9178175926208496
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p2_baskets.png",
++  "temperature": 1.0,
++  "drafted": "7b149116c38705f3be6c52f32993e3809335be75ccc57916201a1382cd37230f",
++  "draft_false": "7b149116c38705f3be6c52f32993e3809335be75ccc57916201a1382cd37230f",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.27543306350708,
++   3.97856068611145
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 0.0,
++  "drafted": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "draft_false": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.804133415222168,
++   3.9560470581054688
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 1.0,
++  "drafted": "25f1eefd3415655d08ce01673bdd8d1b97b80d86ea9e23ddae88c259ebb1cb71",
++  "draft_false": "25f1eefd3415655d08ce01673bdd8d1b97b80d86ea9e23ddae88c259ebb1cb71",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.2749693393707275,
++   3.9991719722747803
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 0.0,
++  "drafted": "4762364a73b9c77f556cbeeaf5c0cea24529fab234096de0c6c86f96346cb4a8",
++  "draft_false": "4762364a73b9c77f556cbeeaf5c0cea24529fab234096de0c6c86f96346cb4a8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   5.410475015640259,
++   3.9946553707122803
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 1.0,
++  "drafted": "560fa8e43ccf8d663dfc6a870517fa4293d94415e3cef7442b924c6cf95c1bb3",
++  "draft_false": "560fa8e43ccf8d663dfc6a870517fa4293d94415e3cef7442b924c6cf95c1bb3",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.039583206176758,
++   3.9560375213623047
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p5_stop_sign.png",
++  "temperature": 0.0,
++  "drafted": "06130d0d64a8e9d227ad0b52024e7d1e3f0a8ac6042c3ea75ee05c808dc08b1b",
++  "draft_false": "06130d0d64a8e9d227ad0b52024e7d1e3f0a8ac6042c3ea75ee05c808dc08b1b",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   5.142924070358276,
++   3.9501216411590576
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p5_stop_sign.png",
++  "temperature": 1.0,
++  "drafted": "b889883325af84e854eea582c23a0f8055ca81543c669cc1c20223c7b9eee487",
++  "draft_false": "b889883325af84e854eea582c23a0f8055ca81543c669cc1c20223c7b9eee487",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.368207931518555,
++   3.9754114151000977
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 0.0,
++  "drafted": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "draft_false": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   13.909806966781616,
++   4.057784557342529
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 1.0,
++  "drafted": "58b3177cbee678a14b34d9e738ae5c1ae32509b47e3e3b6eaa348c5a2b3d3264",
++  "draft_false": "58b3177cbee678a14b34d9e738ae5c1ae32509b47e3e3b6eaa348c5a2b3d3264",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.116495847702026,
++   4.071348190307617
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 0.0,
++  "drafted": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "draft_false": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   5.342305421829224,
++   4.163287162780762
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 1.0,
++  "drafted": "2cf67e41cefda1bcd7255cf34182251e745a625a34b055fbc366d70a53a7ebb8",
++  "draft_false": "2cf67e41cefda1bcd7255cf34182251e745a625a34b055fbc366d70a53a7ebb8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.512879848480225,
++   4.2304863929748535
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v2_intersection_60s.webm",
++  "temperature": 0.0,
++  "drafted": "16ea185af05b3f8750c9c1ab665f234e0379af0bead4eedaf5b6ec25072413c2",
++  "draft_false": "16ea185af05b3f8750c9c1ab665f234e0379af0bead4eedaf5b6ec25072413c2",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   12.458183765411377,
++   6.600754261016846
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v2_intersection_60s.webm",
++  "temperature": 1.0,
++  "drafted": "955e3d3e5e99437da0dd037bb1a6a47762ff11a0084411dc7629b441926d5bc0",
++  "draft_false": "955e3d3e5e99437da0dd037bb1a6a47762ff11a0084411dc7629b441926d5bc0",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   6.734781742095947,
++   6.317157506942749
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/drafted.json b/docs/receipts/qwen4-35b-vision/exactness/drafted.json
+new file mode 100644
+index 000000000..ded044396
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/drafted.json
+@@ -0,0 +1,258 @@
++[
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 0.0,
++  "drafted": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "draft_false": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   1.6704139709472656,
++   3.8913767337799072
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 1.0,
++  "drafted": "780d591429cedc3d7c41e16c29c689cee06be320735d0688e34f7cac799e19b8",
++  "draft_false": "780d591429cedc3d7c41e16c29c689cee06be320735d0688e34f7cac799e19b8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   1.6076033115386963,
++   3.8703548908233643
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p2_baskets.png",
++  "temperature": 0.0,
++  "drafted": "b819f4c2d94aec597eacc558c28de905c577133b57c16d2fec0248e974c074ae",
++  "draft_false": "b819f4c2d94aec597eacc558c28de905c577133b57c16d2fec0248e974c074ae",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.5328996181488037,
++   3.9117989540100098
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p2_baskets.png",
++  "temperature": 1.0,
++  "drafted": "7b149116c38705f3be6c52f32993e3809335be75ccc57916201a1382cd37230f",
++  "draft_false": "7b149116c38705f3be6c52f32993e3809335be75ccc57916201a1382cd37230f",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.9352595806121826,
++   3.9251763820648193
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 0.0,
++  "drafted": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "draft_false": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.1518259048461914,
++   3.9020228385925293
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 1.0,
++  "drafted": "25f1eefd3415655d08ce01673bdd8d1b97b80d86ea9e23ddae88c259ebb1cb71",
++  "draft_false": "25f1eefd3415655d08ce01673bdd8d1b97b80d86ea9e23ddae88c259ebb1cb71",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   3.707165241241455,
++   3.954150676727295
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 0.0,
++  "drafted": "4762364a73b9c77f556cbeeaf5c0cea24529fab234096de0c6c86f96346cb4a8",
++  "draft_false": "4762364a73b9c77f556cbeeaf5c0cea24529fab234096de0c6c86f96346cb4a8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   1.906151294708252,
++   3.961779832839966
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 1.0,
++  "drafted": "560fa8e43ccf8d663dfc6a870517fa4293d94415e3cef7442b924c6cf95c1bb3",
++  "draft_false": "560fa8e43ccf8d663dfc6a870517fa4293d94415e3cef7442b924c6cf95c1bb3",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   1.0790584087371826,
++   3.9694416522979736
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p5_stop_sign.png",
++  "temperature": 0.0,
++  "drafted": "06130d0d64a8e9d227ad0b52024e7d1e3f0a8ac6042c3ea75ee05c808dc08b1b",
++  "draft_false": "06130d0d64a8e9d227ad0b52024e7d1e3f0a8ac6042c3ea75ee05c808dc08b1b",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   3.29937744140625,
++   3.9184632301330566
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p5_stop_sign.png",
++  "temperature": 1.0,
++  "drafted": "b889883325af84e854eea582c23a0f8055ca81543c669cc1c20223c7b9eee487",
++  "draft_false": "b889883325af84e854eea582c23a0f8055ca81543c669cc1c20223c7b9eee487",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.870487928390503,
++   3.948371410369873
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 0.0,
++  "drafted": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "draft_false": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.7878146171569824,
++   4.049481153488159
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 1.0,
++  "drafted": "58b3177cbee678a14b34d9e738ae5c1ae32509b47e3e3b6eaa348c5a2b3d3264",
++  "draft_false": "58b3177cbee678a14b34d9e738ae5c1ae32509b47e3e3b6eaa348c5a2b3d3264",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   2.2082109451293945,
++   4.042112588882446
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 0.0,
++  "drafted": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "draft_false": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   3.8424274921417236,
++   4.424110651016235
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 1.0,
++  "drafted": "2cf67e41cefda1bcd7255cf34182251e745a625a34b055fbc366d70a53a7ebb8",
++  "draft_false": "2cf67e41cefda1bcd7255cf34182251e745a625a34b055fbc366d70a53a7ebb8",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   3.516695976257324,
++   4.21977424621582
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v2_intersection_60s.webm",
++  "temperature": 0.0,
++  "drafted": "16ea185af05b3f8750c9c1ab665f234e0379af0bead4eedaf5b6ec25072413c2",
++  "draft_false": "16ea185af05b3f8750c9c1ab665f234e0379af0bead4eedaf5b6ec25072413c2",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.228074550628662,
++   6.153689861297607
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ },
++ {
++  "file": "v2_intersection_60s.webm",
++  "temperature": 1.0,
++  "drafted": "955e3d3e5e99437da0dd037bb1a6a47762ff11a0084411dc7629b441926d5bc0",
++  "draft_false": "955e3d3e5e99437da0dd037bb1a6a47762ff11a0084411dc7629b441926d5bc0",
++  "equal": true,
++  "tokens": 128,
++  "seconds": [
++   4.505327939987183,
++   6.766541481018066
++  ],
++  "errors": [
++   null,
++   null
++  ]
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/fresh.json b/docs/receipts/qwen4-35b-vision/exactness/fresh.json
+new file mode 100644
+index 000000000..17df4de6d
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/fresh.json
+@@ -0,0 +1,42 @@
++[
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 0.0,
++  "fresh": "f75041a62787f5db414edb4f3f32ec54c5239990ccc66e85f3f59aef485ac938",
++  "resumed": "f75041a62787f5db414edb4f3f32ec54c5239990ccc66e85f3f59aef485ac938",
++  "prompt_tokens": 1266,
++  "cached_fresh": 0,
++  "cached_resumed": 0,
++  "equal": true
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 1.0,
++  "fresh": "19b047e8ade56c4039040df8c7c095445bcf9e0b74105619c09362275f2323e1",
++  "resumed": "19b047e8ade56c4039040df8c7c095445bcf9e0b74105619c09362275f2323e1",
++  "prompt_tokens": 1266,
++  "cached_fresh": 0,
++  "cached_resumed": 0,
++  "equal": true
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 0.0,
++  "fresh": "056bca082c512d2a7efd5aba7cda307adc8d479dcc608c5a2116b5d45de6d4a6",
++  "resumed": "056bca082c512d2a7efd5aba7cda307adc8d479dcc608c5a2116b5d45de6d4a6",
++  "prompt_tokens": 1476,
++  "cached_fresh": 0,
++  "cached_resumed": 0,
++  "equal": true
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 1.0,
++  "fresh": "06882dba81c731f1f887970fbcdfa42c0e9b25bb17cc1eedf041eb0bdeedf549",
++  "resumed": "06882dba81c731f1f887970fbcdfa42c0e9b25bb17cc1eedf041eb0bdeedf549",
++  "prompt_tokens": 1476,
++  "cached_fresh": 0,
++  "cached_resumed": 0,
++  "equal": true
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/resumed.json b/docs/receipts/qwen4-35b-vision/exactness/resumed.json
+new file mode 100644
+index 000000000..ddc360b0b
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/resumed.json
+@@ -0,0 +1,42 @@
++[
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 0.0,
++  "fresh": "f75041a62787f5db414edb4f3f32ec54c5239990ccc66e85f3f59aef485ac938",
++  "resumed": "f75041a62787f5db414edb4f3f32ec54c5239990ccc66e85f3f59aef485ac938",
++  "prompt_tokens": 1266,
++  "cached_fresh": 1237,
++  "cached_resumed": 1261,
++  "equal": true
++ },
++ {
++  "file": "p4_apples.jpg",
++  "temperature": 1.0,
++  "fresh": "19b047e8ade56c4039040df8c7c095445bcf9e0b74105619c09362275f2323e1",
++  "resumed": "19b047e8ade56c4039040df8c7c095445bcf9e0b74105619c09362275f2323e1",
++  "prompt_tokens": 1266,
++  "cached_fresh": 1237,
++  "cached_resumed": 1261,
++  "equal": true
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 0.0,
++  "fresh": "056bca082c512d2a7efd5aba7cda307adc8d479dcc608c5a2116b5d45de6d4a6",
++  "resumed": "056bca082c512d2a7efd5aba7cda307adc8d479dcc608c5a2116b5d45de6d4a6",
++  "prompt_tokens": 1476,
++  "cached_fresh": 1447,
++  "cached_resumed": 1471,
++  "equal": true
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 1.0,
++  "fresh": "06882dba81c731f1f887970fbcdfa42c0e9b25bb17cc1eedf041eb0bdeedf549",
++  "resumed": "06882dba81c731f1f887970fbcdfa42c0e9b25bb17cc1eedf041eb0bdeedf549",
++  "prompt_tokens": 1476,
++  "cached_fresh": 1447,
++  "cached_resumed": 1471,
++  "equal": true
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/text-novision.json b/docs/receipts/qwen4-35b-vision/exactness/text-novision.json
+new file mode 100644
+index 000000000..214a92a01
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/text-novision.json
+@@ -0,0 +1,194 @@
++[
++ {
++  "name": "quicksort-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "295c35a08a456d7985339011199ce26c92f1a22ab9179b52df6bca35019dfabe"
++ },
++ {
++  "name": "quicksort-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "086a98597325bf101fca63cda09445f0870f735053acd5633b90e8a41de811ce"
++ },
++ {
++  "name": "rust-reverse-words",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "05ba8a9fe94519364ca44f9dd3c25630a58ca5feff93b5a079dca65796ffa7ff"
++ },
++ {
++  "name": "rust-reverse-words",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2bdc3a1599493ded2065d0d89191599029959aa88b2827136d46b0feb50796c7"
++ },
++ {
++  "name": "multiply-17-23",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "5ee30afa90ff46571701ff695657f6860c66277493b44eb938072353d8dd47d5"
++ },
++ {
++  "name": "multiply-17-23",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2228a340b4cdbe7ea3db2c2adfe744fcea1b93523692f844207afcd28866bbb8"
++ },
++ {
++  "name": "sleep-tips",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "56736aa8bafc7002a941d1d8aca3ec372d2244d43eb6e5f71454bd4ca95c9f07"
++ },
++ {
++  "name": "sleep-tips",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "c807b064440bd524baf25e77fa3516d32a302f9de3e7f004ae9b4a1e31de4a87"
++ },
++ {
++  "name": "js-debounce-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "92c791e57d126ee7fa5d0d45d1bf30bd2ebb3376779ac91e1847a4c96528ce6d"
++ },
++ {
++  "name": "js-debounce-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "f7b35c9da0394fbc9d144eabf5857e2438caf1c4aef38fcadd7e503d8cdf483b"
++ },
++ {
++  "name": "linear-equation",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "fcc2a092f7283f5dea47c058acf8c3d0554d6e2f920e60a5654f1473924c5828"
++ },
++ {
++  "name": "linear-equation",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "907b44d9a7d7410367b8e8f1afecf21646c26cbf7d00567a2c7c678f6cd3791c"
++ },
++ {
++  "name": "fishing-village",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "aa700d8b4733797051b6df278f810f8285b32ef92bed75e674df4b0127da013d"
++ },
++ {
++  "name": "fishing-village",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "cafb491f690cae60171a283d8582fc274f9b83f69a41b4f63b19e88484964a1f"
++ },
++ {
++  "name": "sql-left-join",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "63c628c201c5ce80cfc1b2815a711622652804f200c274140117aaa6da6f2bc5"
++ },
++ {
++  "name": "sql-left-join",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2106b083187a84d60ae3d64e23ce382c2e6763b9ddaf7af71a06bb331c9aad78"
++ },
++ {
++  "name": "rectangle",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "ea7e4c6656ff0118568ce8d887e1a88012eba24b82bd11c61623430598a868c6"
++ },
++ {
++  "name": "rectangle",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "ebdfb367032d3592d1aa7adf12ec7df8b8f47e5a30af4b4ac4b918d11b58e214"
++ },
++ {
++  "name": "dinner-idea",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "5f71b3597587fcc4d4aaf8a9ccb5ea900995255292379672fb983bd2189015d2"
++ },
++ {
++  "name": "dinner-idea",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "be71ce469e9c1da074ed2e29536e8d4353dadd4e6cdbba34fb988d2db22f5451"
++ },
++ {
++  "name": "c-primes-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "8e8c33036760f50dbb4b353261cebc910ca3717dde561ea5a5840ad225cf8364"
++ },
++ {
++  "name": "c-primes-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "827d8bd7765f279f5a533ef0a3d8a104fb2e16119858ab1fd139551fe7f13846"
++ },
++ {
++  "name": "prime-221",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "086b6a7a9364129e9b034ddfc410a708b4c06612bccb305225dcc57c6fa114ce"
++ },
++ {
++  "name": "prime-221",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "a36d6f1b42e80e373e63ea607ff29948e1daede7edaf3ef1c87801e0f30aa68f"
++ },
++ {
++  "name": "heist-story",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "a73d8e5d9714560d301ea21549e89fbe51ea1ac5eed15124c5755b6ed5e79362"
++ },
++ {
++  "name": "heist-story",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "84b28b31f39e810a29361dd87309945d20e0c8ffc1dffd57f53623b19202315c"
++ },
++ {
++  "name": "bash-line-count",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "3a3c93080b68f0be0633835382e9f55019779fc6af9b17f19124d59ad31603c9"
++ },
++ {
++  "name": "bash-line-count",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "eee3cfb1ef43d34d2b293eb7276aa94e6f43228d3357fe2f8c14db079bb64355"
++ },
++ {
++  "name": "sum-1-250",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "786e1afcdaafc36094fc4143d31a19df5ef9efeca3720bd1ab02d48792f27d3c"
++ },
++ {
++  "name": "sum-1-250",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "bd4684b55d5e01f1b26433b1fcfc0c60d990d8633153cb65c179fce49dbb0c8b"
++ },
++ {
++  "name": "blue-sky",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "318dde20c8733ef6e235afefb9bf5baa8a63693b48e8cd153c0c5152cf495ffe"
++ },
++ {
++  "name": "blue-sky",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "9c2bc550f0536efc1a81bd3d720889c625e2154ce8a2a103e6f313aa323a30ef"
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/text-vision.json b/docs/receipts/qwen4-35b-vision/exactness/text-vision.json
+new file mode 100644
+index 000000000..214a92a01
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/text-vision.json
+@@ -0,0 +1,194 @@
++[
++ {
++  "name": "quicksort-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "295c35a08a456d7985339011199ce26c92f1a22ab9179b52df6bca35019dfabe"
++ },
++ {
++  "name": "quicksort-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "086a98597325bf101fca63cda09445f0870f735053acd5633b90e8a41de811ce"
++ },
++ {
++  "name": "rust-reverse-words",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "05ba8a9fe94519364ca44f9dd3c25630a58ca5feff93b5a079dca65796ffa7ff"
++ },
++ {
++  "name": "rust-reverse-words",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2bdc3a1599493ded2065d0d89191599029959aa88b2827136d46b0feb50796c7"
++ },
++ {
++  "name": "multiply-17-23",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "5ee30afa90ff46571701ff695657f6860c66277493b44eb938072353d8dd47d5"
++ },
++ {
++  "name": "multiply-17-23",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2228a340b4cdbe7ea3db2c2adfe744fcea1b93523692f844207afcd28866bbb8"
++ },
++ {
++  "name": "sleep-tips",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "56736aa8bafc7002a941d1d8aca3ec372d2244d43eb6e5f71454bd4ca95c9f07"
++ },
++ {
++  "name": "sleep-tips",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "c807b064440bd524baf25e77fa3516d32a302f9de3e7f004ae9b4a1e31de4a87"
++ },
++ {
++  "name": "js-debounce-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "92c791e57d126ee7fa5d0d45d1bf30bd2ebb3376779ac91e1847a4c96528ce6d"
++ },
++ {
++  "name": "js-debounce-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "f7b35c9da0394fbc9d144eabf5857e2438caf1c4aef38fcadd7e503d8cdf483b"
++ },
++ {
++  "name": "linear-equation",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "fcc2a092f7283f5dea47c058acf8c3d0554d6e2f920e60a5654f1473924c5828"
++ },
++ {
++  "name": "linear-equation",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "907b44d9a7d7410367b8e8f1afecf21646c26cbf7d00567a2c7c678f6cd3791c"
++ },
++ {
++  "name": "fishing-village",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "aa700d8b4733797051b6df278f810f8285b32ef92bed75e674df4b0127da013d"
++ },
++ {
++  "name": "fishing-village",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "cafb491f690cae60171a283d8582fc274f9b83f69a41b4f63b19e88484964a1f"
++ },
++ {
++  "name": "sql-left-join",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "63c628c201c5ce80cfc1b2815a711622652804f200c274140117aaa6da6f2bc5"
++ },
++ {
++  "name": "sql-left-join",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "2106b083187a84d60ae3d64e23ce382c2e6763b9ddaf7af71a06bb331c9aad78"
++ },
++ {
++  "name": "rectangle",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "ea7e4c6656ff0118568ce8d887e1a88012eba24b82bd11c61623430598a868c6"
++ },
++ {
++  "name": "rectangle",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "ebdfb367032d3592d1aa7adf12ec7df8b8f47e5a30af4b4ac4b918d11b58e214"
++ },
++ {
++  "name": "dinner-idea",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "5f71b3597587fcc4d4aaf8a9ccb5ea900995255292379672fb983bd2189015d2"
++ },
++ {
++  "name": "dinner-idea",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "be71ce469e9c1da074ed2e29536e8d4353dadd4e6cdbba34fb988d2db22f5451"
++ },
++ {
++  "name": "c-primes-raw",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "8e8c33036760f50dbb4b353261cebc910ca3717dde561ea5a5840ad225cf8364"
++ },
++ {
++  "name": "c-primes-raw",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "827d8bd7765f279f5a533ef0a3d8a104fb2e16119858ab1fd139551fe7f13846"
++ },
++ {
++  "name": "prime-221",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "086b6a7a9364129e9b034ddfc410a708b4c06612bccb305225dcc57c6fa114ce"
++ },
++ {
++  "name": "prime-221",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "a36d6f1b42e80e373e63ea607ff29948e1daede7edaf3ef1c87801e0f30aa68f"
++ },
++ {
++  "name": "heist-story",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "a73d8e5d9714560d301ea21549e89fbe51ea1ac5eed15124c5755b6ed5e79362"
++ },
++ {
++  "name": "heist-story",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "84b28b31f39e810a29361dd87309945d20e0c8ffc1dffd57f53623b19202315c"
++ },
++ {
++  "name": "bash-line-count",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "3a3c93080b68f0be0633835382e9f55019779fc6af9b17f19124d59ad31603c9"
++ },
++ {
++  "name": "bash-line-count",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "eee3cfb1ef43d34d2b293eb7276aa94e6f43228d3357fe2f8c14db079bb64355"
++ },
++ {
++  "name": "sum-1-250",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "786e1afcdaafc36094fc4143d31a19df5ef9efeca3720bd1ab02d48792f27d3c"
++ },
++ {
++  "name": "sum-1-250",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "bd4684b55d5e01f1b26433b1fcfc0c60d990d8633153cb65c179fce49dbb0c8b"
++ },
++ {
++  "name": "blue-sky",
++  "temperature": 0.0,
++  "status": 200,
++  "token_sha256": "318dde20c8733ef6e235afefb9bf5baa8a63693b48e8cd153c0c5152cf495ffe"
++ },
++ {
++  "name": "blue-sky",
++  "temperature": 1.0,
++  "status": 200,
++  "token_sha256": "9c2bc550f0536efc1a81bd3d720889c625e2154ce8a2a103e6f313aa323a30ef"
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/exactness/together.json b/docs/receipts/qwen4-35b-vision/exactness/together.json
+new file mode 100644
+index 000000000..e15a0ddfb
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/exactness/together.json
+@@ -0,0 +1,74 @@
++[
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 0.0,
++  "alone": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "together": "3ac30676bcfa7c7a07449f85b0c5ffc043ff29de970b0e8bf3a869f25784c4b3",
++  "equal": true,
++  "seconds_together": 2.7631661891937256,
++  "wall": 4.721950054168701
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 0.0,
++  "alone": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "together": "eb5d801ba1621a6ed8931a69cd995c888cf3bf32eb3b3bec408bba425d74ce4c",
++  "equal": true,
++  "seconds_together": 3.386340856552124,
++  "wall": 4.722014904022217
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 0.0,
++  "alone": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "together": "e88e2e400f2dfbac0c5d461749d78173d669af4058b50cff7d5cde81859dc396",
++  "equal": true,
++  "seconds_together": 4.003154039382935,
++  "wall": 4.7220189571380615
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 0.0,
++  "alone": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "together": "8c47bdb72b65f8298530e83278cd7581e1e64478c58e5f5612804644fb3c8ce0",
++  "equal": true,
++  "seconds_together": 4.716306447982788,
++  "wall": 4.722020864486694
++ },
++ {
++  "file": "p1_sign_small_square.jpg",
++  "temperature": 1.0,
++  "alone": "e5fad9947e5ba68156bafe5e4f934db09a5b3508b9acc02c4514a7a5f214e572",
++  "together": "e5fad9947e5ba68156bafe5e4f934db09a5b3508b9acc02c4514a7a5f214e572",
++  "equal": true,
++  "seconds_together": 3.9952359199523926,
++  "wall": 5.008708238601685
++ },
++ {
++  "file": "p3_cat.webp",
++  "temperature": 1.0,
++  "alone": "56304a65f7fb61b142ccd1564f9bd544ff8c92e601ca0a1b6a5d2b0e81df8ac4",
++  "together": "56304a65f7fb61b142ccd1564f9bd544ff8c92e601ca0a1b6a5d2b0e81df8ac4",
++  "equal": true,
++  "seconds_together": 4.998208284378052,
++  "wall": 5.009013652801514
++ },
++ {
++  "file": "p6_bridge_wide.jpg",
++  "temperature": 1.0,
++  "alone": "1ac562bab753854ada68d1e4a3026248eb5c2a6d23943065302fd2e6e32f2514",
++  "together": "1ac562bab753854ada68d1e4a3026248eb5c2a6d23943065302fd2e6e32f2514",
++  "equal": true,
++  "seconds_together": 3.603576183319092,
++  "wall": 5.009035587310791
++ },
++ {
++  "file": "v1_duckling_10s.webm",
++  "temperature": 1.0,
++  "alone": "046a370aad780c76a617cbb7b2d7f89700b77b13df49ef028b086b8401d6f0eb",
++  "together": "046a370aad780c76a617cbb7b2d7f89700b77b13df49ef028b086b8401d6f0eb",
++  "equal": true,
++  "seconds_together": 3.150545835494995,
++  "wall": 5.009038686752319
++ }
++]
+\ No newline at end of file
+diff --git a/docs/receipts/qwen4-35b-vision/video-processor.json b/docs/receipts/qwen4-35b-vision/video-processor.json
+new file mode 100644
+index 000000000..766bc0daf
+--- /dev/null
++++ b/docs/receipts/qwen4-35b-vision/video-processor.json
+@@ -0,0 +1,19 @@
++{
++  "file": "video_preprocessor_config.json",
++  "sources": [
++    {"repo": "RadixArk/Qwen4-35B-A3B-NVFP4", "revision": "7d83fac3c8f038eebf69d6373e332853fb5001a7"},
++    {"repo": "Qwen/Qwen4-35B-A3B", "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb"}
++  ],
++  "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
++  "git_blob": "99c30fc9460d75518770fbbb0f3804d77f671896",
++  "checked": {
++    "patch_size": 16,
++    "temporal_patch_size": 2,
++    "merge_size": 2,
++    "size.shortest_edge": 4096,
++    "size.longest_edge": 25165824
++  },
++  "image_processor_bounds": {"shortest_edge": 65536, "longest_edge": 16777216},
++  "fixture": "zig/src/core/qwen_vl/fixtures/qwen4_35b_video_preprocessor_config.json",
++  "startup_log": "info: vision: video frames take video_preprocessor_config.json: 4096 to 25165824 pixels"
++}
+-- 
+2.53.0
+

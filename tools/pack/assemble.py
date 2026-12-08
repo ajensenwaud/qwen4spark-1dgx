@@ -13,8 +13,9 @@ import argparse, glob, json, os, shutil, struct
 COPY = ["chat_template.jinja", "generation_config.json", "preprocessor_config.json", "processor_config.json",
         "video_preprocessor_config.json", "tokenizer_config.json", "tiktoken.model", "LICENSE",
         "configuration.json", "encoding_qwen4.py", "processing_qwen4.py", "tokenization_qwen4.py", "qwen4_detector.py"]
-# The engine falls back to tokenizer-compat/ (with the chat template) only when the root has no tokenizer.json.
+# The tokenizer and chat template the engine reads, linked to the root (TensorFold main reads them only there).
 COPY_DIRS = ["tokenizer-compat"]
+ROOT_LINKS = ["tokenizer.json", "chat_template.jinja"]
 
 
 def header(path):
@@ -108,8 +109,11 @@ def main():
         src = next((os.path.join(d, f) for d in (a.source, a.experts) if os.path.isdir(os.path.join(d, f))), None)
         if src:
             shutil.copytree(src, os.path.join(a.out, f), dirs_exist_ok=True)
-    if os.path.exists(os.path.join(a.out, "tokenizer.json")):
-        os.remove(os.path.join(a.out, "tokenizer.json"))
+    for f in ROOT_LINKS:
+        dst = os.path.join(a.out, f)
+        if os.path.lexists(dst):
+            os.remove(dst)
+        os.symlink(os.path.join("tokenizer-compat", f), dst)
     total = sum(it[5] for _, items in shards for it in items)
     json.dump({"metadata": {"total_size": total}, "weight_map": dict(sorted(weight_map.items()))},
               open(os.path.join(a.out, "model.safetensors.index.json"), "w"), indent=1)

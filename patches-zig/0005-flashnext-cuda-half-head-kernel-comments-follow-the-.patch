@@ -1,0 +1,72 @@
+From 9cff7717642b82cc883dec037a5149587023ad70 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:19:40 +1100
+Subject: [PATCH 05/25] flashnext cuda: half-head kernel comments follow the
+ shape
+
+---
+ zig/kernels/cuda/flashnext_batch.cu     | 6 +++---
+ zig/kernels/cuda/flashnext_gdn_tpr.cuh  | 2 +-
+ zig/tests/fixtures/gradient-serving.tsv | 2 +-
+ 3 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 810532daf..b342df552 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -41,7 +41,7 @@ extern "C" __global__ void fn_shift_window(__nv_bfloat16* __restrict__ win, cons
+ 
+ namespace fn_gdn {
+ constexpr int DK = FLASHNEXT_DK, DV = FLASHNEXT_DV, TAPS = FLASHNEXT_TAPS;
+-// A layer's key and value heads (all 16 and 48, or one rank's 8 and 24): its conv channels and projection row width.
++// A layer's key and value heads (all of them, or one rank's half): its conv channels and projection row width.
+ template <int NK, int NV> struct G {
+     static constexpr int C = 2 * NK * DK + NV * DV;
+     static constexpr int PW = C + NV * DV + 2 * NV;
+@@ -324,7 +324,7 @@ extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
+ // A shared pass's lanes, one launch a DeltaNet step: fn_gdn_lanes_keep / front / chain / shift.
+ #include "flashnext_gdn_lanes.cuh"
+ 
+-// fn_gdn_rows and fn_gdn_rows_to on one rank's 8 key and 24 value heads.
++// fn_gdn_rows and fn_gdn_rows_to on one rank's half of the key and value heads.
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_h8(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+@@ -373,7 +373,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm(
+     gdn_norm<FLASHNEXT_NK, FLASHNEXT_NV>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
+-// fn_gdn_norm on one rank's 24 value heads (z read from its 8,240-wide projection rows).
++// fn_gdn_norm on one rank's half of the value heads (z read from its half-width projection rows).
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+diff --git a/zig/kernels/cuda/flashnext_gdn_tpr.cuh b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+index af183cc23..ee6460f41 100644
+--- a/zig/kernels/cuda/flashnext_gdn_tpr.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+@@ -27,7 +27,7 @@ __device__ __forceinline__ float tree(float (&x)[32 / TPR]) {
+     for (int m = TPR / 2; m >= 1; m >>= 1) r = r + __shfl_xor_sync(0xffffffffu, r, m);
+     return r;
+ }
+-// NK key and NV value heads (a layer's 16 and 48, or one rank's 8 and 24), TPR threads a state row, STEPS rows a stage
++// NK key and NV value heads (all of a layer's, or one rank's half), TPR threads a state row, STEPS rows a stage
+ template <int NK, int NV, int TPR, int STEPS>
+ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+                                       const float* __restrict__ gb, const float* state_in, float* state_out, int rows,
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index cd39b1bd0..1b98d0907 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -11,7 +11,7 @@ zig/kernels/cuda/experts_pack.cu	578e9a607f678f0547aaeb312d18252ea0608bad7fe71bb
+ zig/kernels/cuda/experts_prefill.cu	5f325dc6d8134624b30b5e99c5764f75beb3c344b5f949d38bfaa41bc8dfe5dc	raw
+ zig/kernels/cuda/experts_rows.cu	714b76ad72ff45715c5ebf6b57365f0f41789ad301871f07168a016412df13a7	raw
+ zig/kernels/cuda/flashnext_attn.cu	9731e39b67a8adb4a0a42222e9f888877932f2aa7108b1631ea61016083d3b71	raw
+-zig/kernels/cuda/flashnext_batch.cu	74602e1a31c5b908b36230696978b5c64c9403b1e617a22616cd223a721d3e4b	raw
++zig/kernels/cuda/flashnext_batch.cu	1b82ab23d10f59e35c854556466477afabe7794b3649ab4217c31e9ab287540f	raw
+ zig/kernels/cuda/flashnext_gdn.cu	d00409f95b6503e23e62523ae06a70691d787545e9aa0c00669889fdf2538bc0	raw
+ zig/kernels/cuda/flashnext_hc.cu	a9f009e846d31f391ddd553d894054dff30791e9126322c3f894b0be40b9a660	raw	main 5c7cf5c117, d88c1ed57d (sum_rn and rms_scale shared; same SASS)
+ zig/kernels/cuda/flashnext_mtp.cu	a9c21f52cd00d9aa05e9cf1dae5b0168e5e48f87cb3a4a226221b89037acd6d9	raw	#2927, the MTP rows' row best split over 32 blocks a row (fn_row_best_max, fn_row_best_sum), fn_row_best's bits
+-- 
+2.53.0
+

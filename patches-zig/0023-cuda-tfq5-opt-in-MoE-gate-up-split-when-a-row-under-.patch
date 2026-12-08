@@ -1,0 +1,460 @@
+From d5c2e250328e2259b9e556859a314373a3d0478c Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:40:31 +1100
+Subject: [PATCH 23/25] cuda tfq5: opt-in MoE gate/up split when a row
+ under-fills the SMs
+
+TF_CUDA_TFQ5_MOE_GU_SPLIT=1 splits the routed experts' gate/up over
+its input when one row's grid is smaller than the GPU's SM count, and
+adds the fp32 partials in a fixed order. The split comes from the
+layer's shape and the SM count alone. Unset or 0 keeps the fused kernel.
+---
+ docs/environment-names.md                    |   1 +
+ docs/environment.md                          |   1 +
+ zig/kernels/cuda/tfq5_moe.cuh                | 106 +++++++++++++++
+ zig/src/cuda/root.zig                        |   1 +
+ zig/src/cuda/tfq5.zig                        |  13 +-
+ zig/src/cuda/tfq5_moe.zig                    | 132 ++++++++++++++++++-
+ zig/src/platform/environment.zig             |   1 +
+ zig/src/platform/environment_tfq5_valid.zig  |   7 +
+ zig/src/platform/environment_valid_cases.zig |   2 +-
+ zig/tests/fixtures/gradient-serving.tsv      |   6 +-
+ 10 files changed, 255 insertions(+), 15 deletions(-)
+ create mode 100644 zig/src/platform/environment_tfq5_valid.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 077746260..4f9ec9090 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -306,6 +306,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_CUDA_SEGMENTS` | release, tool, test | other |
+ | `TF_CUDA_TEST_ATTN_MT2` | release, tool, test | other |
+ | `TF_CUDA_TEST_MLP128` | release, tool, test | other |
++| `TF_CUDA_TFQ5_MOE_GU_SPLIT` | release, tool, test | other |
+ | `TF_CUDA_TFQ5_SHAPE_SPLITK` | release, tool, test | other |
+ | `TF_DENSE_DECODE_GRAPH` | release, tool, test | other |
+ | `TF_DENSE_PROMPT_BF16` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 68f1191fe..8e7ff8ada 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -49,6 +49,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_KOLIBRI_COUNTERS` | Kolibri-1 and 1.1 on CUDA: exactly `0` or `1`; unset or blank is `0`. `1` counts each layer's launches and rows host side for the device checks (`kolibri-audit-counts`) and runs decode steps and rounds eager; tokens are the same either way |
+ | `TENSORFOLD_KOLIBRI_GRAPHS` | Kolibri-1 on CUDA: exactly `0` or `1`; unset or blank is `1`. `1` replays one-row decode steps and multi-row decode rounds from CUDA graphs captured once a shape; `0` runs both eager. Tokens are the same either way |
+ | `TF_CUDA_POOL_AFTER_WARMUP` | Dense Qwen 3.5/3.8 on CUDA: exactly `0` or `1`; default `0` (blank is refused). `1` sizes the still-empty KV page pool again after warm-up from the free memory then measured, under the same reserve and cap; it applies only to a one-rank paged serve with `--prompt-cache-gib 0` and without `--slide` or vision, and other modes keep their startup pool. A pool that cannot keep its pages and the reserve is refused by name; `/memory` reports the decision |
++| `TF_CUDA_TFQ5_MOE_GU_SPLIT` | CUDA TFQ5 routed experts: exactly `0` or `1`; default `0` (blank is refused). `0` runs gate/up as one fused kernel, as before. `1` splits gate/up over its input when one row's grid is smaller than the GPU's SM count, chosen from the layer's shape and the SM count alone, and adds the fp32 partials in a fixed order; tokens can then differ from the default |
+ | `TF_CUDA_TFQ5_SHAPE_SPLITK` | CUDA TFQ5 dense decode (1-8 rows): exactly `0` or `1`; default `0` (blank is refused). `0` keeps the split-K chosen from the shape and the row count. `1` chooses it from the shape alone, so each of 2-8 batched rows sums in the same order as a one-row run; batched tokens can then differ from the default |
+ | `TF_DRM_CARD` | A device path without control characters to a DRM card, or empty for `/dev/dri/card0`; read only while the carveout is on and its source is `drm` |
+ | `TF_QWEN4_CUDA_EXL3` | Qwen4 on CUDA: exactly `0` or `1`; default `0` (off). `1` admits Qwen4 EXL3 checkpoints on native CUDA using BF16 activations and KV, whose logits may differ from FP16 ExLlamaV3; unset, blank or `0` refuses EXL3 checkpoints and leaves non-EXL3 Qwen4 paths untouched |
+diff --git a/zig/kernels/cuda/tfq5_moe.cuh b/zig/kernels/cuda/tfq5_moe.cuh
+index 1d617e1b4..1c28f1f57 100644
+--- a/zig/kernels/cuda/tfq5_moe.cuh
++++ b/zig/kernels/cuda/tfq5_moe.cuh
+@@ -170,6 +170,112 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_swiglu(
+     }
+ }
+ 
++// Split-K gate+up for grids that under-fill the GPU: block z sums input blocks z*nb.. into fp32 partials.
++extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_gu_part(
++    const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const uint16_t* __restrict__ lut_f16, const void* __restrict__ x,
++    const int32_t* __restrict__ picks, float* __restrict__ part,
++    uint32_t dims, uint32_t inter, uint32_t experts, uint32_t top_k,
++    uint32_t pick_stride, uint32_t x_stride, uint32_t flags
++) {
++    uint32_t br = blockIdx.x, slot_flat = blockIdx.y, z = blockIdx.z, nsplit = gridDim.z;
++    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
++    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
++
++    __shared__ alignas(16) uint16_t s_lut[2048];
++    __shared__ alignas(16) float s_xg[8 * 128];
++    __shared__ alignas(16) float s_xu[8 * 128];
++
++    uint32_t tid = threadIdx.x;
++    uint32_t warp = tid >> 5, lane = tid & 31u;
++    reinterpret_cast<uint4*>(s_lut)[tid] = __ldg(&reinterpret_cast<const uint4*>(lut_f16)[tid]);
++
++    Tfq5ExpertMeta em = metas[eid];
++    uint32_t nbc = dims >> 7, nb = nbc / nsplit, bc0 = z * nb;
++    uint32_t in_f32 = flags & 1u;
++    bool g_has_su = (em.flags & 1u) != 0u, u_has_su = (em.flags & 4u) != 0u;
++    bool same_su = (!g_has_su && !u_has_su) || (g_has_su && u_has_su && em.gate_su_off == em.up_su_off);
++
++    // every warp rotates input blocks of this split up front, so the weight stream below runs without barriers
++    for (uint32_t i = warp; i < (same_su ? nb : 2u * nb); i += 8u) {
++        bool up = i >= nb;
++        uint32_t j = up ? i - nb : i, col = (bc0 + j) * 128u + lane * 4u;
++        float4 vx = tfq5_load4_x(x, static_cast<uint64_t>(row) * x_stride + col, in_f32);
++        vx = tfq5m_mul_su(vx, su_sv, up ? em.up_su_off : em.gate_su_off, col, up ? u_has_su : g_has_su);
++        tfq5_fwht128_simd4(vx, lane);
++        *reinterpret_cast<float4*>((up ? s_xu : s_xg) + j * 128u + lane * 4u) = vx;
++    }
++    __syncthreads();
++
++    const uint32_t* g_row_w = words + em.gate_word_off + static_cast<uint64_t>(br) * nbc * (256ull * em.gate_rate_x2);
++    const uint32_t* u_row_w = words + em.up_word_off + static_cast<uint64_t>(br) * nbc * (256ull * em.up_rate_x2);
++    const uint16_t* g_row_sc = scales + em.gate_sc_off + static_cast<uint64_t>(br) * nbc;
++    const uint16_t* u_row_sc = scales + em.up_sc_off + static_cast<uint64_t>(br) * nbc;
++    const float* s_xu_use = same_su ? s_xg : s_xu;
++
++    float glo = 0.0f, ghi = 0.0f, ulo = 0.0f, uhi = 0.0f;
++    for (uint32_t j = 0u; j < nb; ++j) {
++        uint32_t bc = bc0 + j;
++        float gsc = __half2float(*reinterpret_cast<const __half*>(&g_row_sc[bc]));
++        float usc = __half2float(*reinterpret_cast<const __half*>(&u_row_sc[bc]));
++        tfq5m_block_dispatch(em.gate_rate_x2, g_row_w, bc, gsc, s_lut, s_xg + j * 128u, warp, lane, glo, ghi);
++        tfq5m_block_dispatch(em.up_rate_x2, u_row_w, bc, usc, s_lut, s_xu_use + j * 128u, warp, lane, ulo, uhi);
++    }
++
++    glo += __shfl_xor_sync(0xFFFFFFFFu, glo, 1); glo += __shfl_xor_sync(0xFFFFFFFFu, glo, 2);
++    ghi += __shfl_xor_sync(0xFFFFFFFFu, ghi, 1); ghi += __shfl_xor_sync(0xFFFFFFFFu, ghi, 2);
++    ulo += __shfl_xor_sync(0xFFFFFFFFu, ulo, 1); ulo += __shfl_xor_sync(0xFFFFFFFFu, ulo, 2);
++    uhi += __shfl_xor_sync(0xFFFFFFFFu, uhi, 1); uhi += __shfl_xor_sync(0xFFFFFFFFu, uhi, 2);
++
++    uint32_t g = lane >> 2, t = lane & 3u;
++    if (t == 0u) {
++        float* p = part + (static_cast<uint64_t>(slot_flat) * nsplit + z) * 2ull * inter + br * 128u + warp * 16u + g;
++        p[0] = glo; p[8] = ghi;
++        p[inter] = ulo; p[inter + 8u] = uhi;
++    }
++}
++
++// Sums the gate/up partials in split order, then inv-FWHT -> sv -> SwiGLU -> act_out, as the fused kernel ends.
++extern "C" __global__ __launch_bounds__(32) void tf_tfq5_moe_gu_finish(
++    const uint16_t* __restrict__ su_sv, const Tfq5ExpertMeta* __restrict__ metas,
++    const int32_t* __restrict__ picks, const float* __restrict__ part, void* __restrict__ act_out,
++    uint32_t inter, uint32_t experts, uint32_t top_k, uint32_t pick_stride, uint32_t nsplit,
++    uint32_t act_mode, float param0, float param1, uint32_t flags
++) {
++    uint32_t br = blockIdx.x, slot_flat = blockIdx.y, lane = threadIdx.x;
++    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
++    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
++
++    Tfq5ExpertMeta em = metas[eid];
++    uint32_t act_f32 = (flags >> 2) & 1u;
++    bool g_has_sv = (em.flags & 2u) != 0u, u_has_sv = (em.flags & 8u) != 0u;
++    const float* p = part + static_cast<uint64_t>(slot_flat) * nsplit * 2ull * inter + br * 128u + lane * 4u;
++    float4 vg = *reinterpret_cast<const float4*>(p);
++    float4 vu = *reinterpret_cast<const float4*>(p + inter);
++    for (uint32_t z = 1u; z < nsplit; ++z) {
++        p += 2ull * inter;
++        float4 a = *reinterpret_cast<const float4*>(p);
++        float4 b = *reinterpret_cast<const float4*>(p + inter);
++        vg = make_float4(vg.x + a.x, vg.y + a.y, vg.z + a.z, vg.w + a.w);
++        vu = make_float4(vu.x + b.x, vu.y + b.y, vu.z + b.z, vu.w + b.w);
++    }
++    tfq5_fwht128_simd4(vg, lane);
++    tfq5_fwht128_simd4(vu, lane);
++    uint32_t col = br * 128u + lane * 4u;
++    vg = tfq5m_mul_su(vg, su_sv, em.gate_sv_off, col, g_has_sv);
++    vu = tfq5m_mul_su(vu, su_sv, em.up_sv_off, col, u_has_sv);
++    float4 va = make_float4(
++        tfq5m_activate(vg.x, vu.x, act_mode, param0, param1),
++        tfq5m_activate(vg.y, vu.y, act_mode, param0, param1),
++        tfq5m_activate(vg.z, vu.z, act_mode, param0, param1),
++        tfq5m_activate(vg.w, vu.w, act_mode, param0, param1)
++    );
++    tfq5_store4_y(act_out, static_cast<uint64_t>(slot_flat) * inter + col, va, act_f32);
++}
++
+ // Fused MoE down (independent down_rate_x2) -> inv-FWHT -> sv -> ey[row, slot, dims]; zeros non-owned slots.
+ extern "C" __global__ __launch_bounds__(256) void tf_tfq5_moe_down(
+     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index 462f007de..25ed5d13b 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -178,6 +178,7 @@ test {
+     _ = tfq3_tp;
+     _ = tfq4;
+     _ = tfq5;
++    _ = tfq5.moe_rt;
+     _ = tfq6;
+     _ = @import("modelopt.zig");
+     _ = @import("ck.zig");
+diff --git a/zig/src/cuda/tfq5.zig b/zig/src/cuda/tfq5.zig
+index b18f8c19e..a4de4186d 100644
+--- a/zig/src/cuda/tfq5.zig
++++ b/zig/src/cuda/tfq5.zig
+@@ -171,6 +171,8 @@ pub const Kernels = struct {
+     partials_floats: usize = 0,
+     moe_act: ?DeviceBuffer = null,
+     moe_act_floats: usize = 0,
++    /// `TF_CUDA_TFQ5_MOE_GU_SPLIT=1` only: the SM count, the two kernels and the partials; null keeps the fused kernel.
++    gu_split: ?moe_rt.GuSplit = null,
+     /// Default off: decode keeps main's row-count split, so default tokens equal main's.
+     shape_split: bool = shape_split_default,
+ 
+@@ -200,6 +202,7 @@ pub const Kernels = struct {
+             .moe_gu = try mod.function("tf_tfq5_moe_gu_swiglu"),
+             .moe_down = try mod.function("tf_tfq5_moe_down"),
+             .moe_own_picks = try mod.function("tf_tfq5_moe_own_picks"),
++            .gu_split = try moe_rt.GuSplit.open(d, mod),
+             .shape_split = try @import("sys").environment.read(bool, shape_split_env, shape_split_default),
+         };
+     }
+@@ -232,6 +235,7 @@ pub const Kernels = struct {
+         if (k.xrot) |*b| b.free();
+         if (k.partials) |*b| b.free();
+         if (k.moe_act) |*b| b.free();
++        if (k.gu_split) |*g| g.part.free();
+         k.mod.unload();
+         k.* = undefined;
+     }
+@@ -516,15 +520,6 @@ pub fn uploadTables(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: [
+ /// Collection of `TFP5` v5 dense shards uploaded to device memory (uniform and `FLAG_PER_ROWBLK_RATE` mixed).
+ pub const Tfp5Store = @import("tfq5_store.zig").Tfp5Store;
+ 
+-test "CUDA TFQ5: expert row chunks use actual staging capacity" {
+-    var scratch: moe_rt.ActScratch = .{ .ptr = 0, .elements = 4095, .fp32 = false };
+-    try std.testing.expectError(error.Tfq5ScratchNotReserved, scratch.rowCapacity(8, 512));
+-    scratch.elements = 8191;
+-    try std.testing.expectEqual(@as(usize, 1), try scratch.rowCapacity(8, 512));
+-    scratch.elements = 8192;
+-    try std.testing.expectEqual(@as(usize, 2), try scratch.rowCapacity(8, 512));
+-}
+-
+ test "CUDA TFQ5: DenseWeight.sliceRows Col-TP offsets (uniform and mixed) and Split-K heuristic" {
+     const w: DenseWeight = .{
+         .words = 0x100000,
+diff --git a/zig/src/cuda/tfq5_moe.zig b/zig/src/cuda/tfq5_moe.zig
+index 57146a42b..b0d03ad34 100644
+--- a/zig/src/cuda/tfq5_moe.zig
++++ b/zig/src/cuda/tfq5_moe.zig
+@@ -7,6 +7,10 @@ const launch_ = @import("launch.zig");
+ const stream_ = @import("stream.zig");
+ const memory = @import("memory.zig");
+ const base = @import("tfq5.zig");
++const abi = @import("abi.zig");
++const module = @import("module.zig");
++const Module = module.Module;
++const Function = module.Function;
+ 
+ const Driver = driver.Driver;
+ const Stream = stream_.Stream;
+@@ -283,6 +287,100 @@ pub fn uploadMoePathSlice(
+     };
+ }
+ 
++/// Gate/up input splits from the shape and SM count alone: 1 without `sms` or when one row's grid fills the SMs.
++pub fn guSplit(dims: u32, inter: u32, top_k: u32, sms: ?u32) u32 {
++    const n = sms orelse return 1;
++    const nbc = dims >> 7;
++    const blocks = (inter >> 7) * top_k;
++    if (blocks == 0 or blocks >= n) return 1;
++    var best: u32 = 1;
++    var s: u32 = 2;
++    // a split's input blocks must fit the part kernel's 8-block rotation buffers; aim for ~4 blocks an SM
++    while (s <= 16 and nbc % s == 0) : (s *= 2) {
++        if (nbc / s <= 8) best = s;
++        if (best == s and blocks * s >= 4 * n) break;
++    }
++    return best;
++}
++
++pub const gu_split_env = "TF_CUDA_TFQ5_MOE_GU_SPLIT";
++
++/// The opt-in gate/up split (`TF_CUDA_TFQ5_MOE_GU_SPLIT=1`): the device's SM count and fp32 partials scratch.
++pub const GuSplit = struct {
++    sms: u32,
++    part: DeviceBuffer,
++    floats: usize,
++    part_fn: Function,
++    finish_fn: Function,
++
++    /// 64 rows of a top-8, 512-wide layer at 8 splits; wider calls run in row chunks.
++    pub const part_floats: usize = 4 << 20;
++
++    /// Null, which keeps the fused kernel and main's bytes, unless the switch is 1.
++    pub fn open(d: *const Driver, mod: Module) !?GuSplit {
++        if (!try @import("sys").environment.read(bool, gu_split_env, false)) return null;
++        return try init(d, mod);
++    }
++
++    pub fn init(d: *const Driver, mod: Module) !GuSplit {
++        var dev: abi.Device = 0;
++        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        var sms: c_int = 0;
++        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
++        const part_fn = try mod.function("tf_tfq5_moe_gu_part");
++        const finish_fn = try mod.function("tf_tfq5_moe_gu_finish");
++        const part = try DeviceBuffer.alloc(d, part_floats * 4);
++        return .{ .sms = @intCast(@max(sms, 1)), .part = part, .floats = part_floats, .part_fn = part_fn, .finish_fn = finish_fn };
++    }
++
++    /// Rows whose partials `[slot][split][gate, up][inter]` fit the scratch.
++    pub fn rowCapacity(g: GuSplit, top: u32, inter: u32, split: u32) !usize {
++        const per_row = try std.math.mul(usize, @as(usize, top) * split, 2 * @as(usize, inter));
++        const capacity = g.floats / per_row;
++        if (capacity == 0) return error.Tfq5ScratchNotReserved;
++        return capacity;
++    }
++};
++
++/// Split gate/up: `tf_tfq5_moe_gu_part` writes each split's fp32 partials, `tf_tfq5_moe_gu_finish` adds them in order.
++pub fn launchGuSplit(k: *const base.Kernels, stream: Stream, l: MoeLayer, x: u64, x_stride: usize, picks: u64, pick_stride: u32, act: u64, top_k: u32, slots: u32, split: u32, mode: tfq5.MoeActMode, param0: f32, param1: f32, flags: u32) !void {
++    const g = k.gu_split.?;
++    const part = g.part.ptr;
++    var a: launch_.Args = .{};
++    a.add(l.words);
++    a.add(l.scales);
++    a.add(l.su_sv);
++    a.add(l.metas);
++    a.add(l.lut_fp16);
++    a.add(x);
++    a.add(picks);
++    a.add(part);
++    a.add(l.dims);
++    a.add(l.inter);
++    a.add(l.experts);
++    a.add(top_k);
++    a.add(pick_stride);
++    a.add(@as(u32, @intCast(x_stride)));
++    a.add(flags);
++    try launch_.launch(g.part_fn, .{ .grid = .{ .x = l.inter >> 7, .y = slots, .z = split }, .block = .{ .x = 256 } }, stream, &a);
++    var f: launch_.Args = .{};
++    f.add(l.su_sv);
++    f.add(l.metas);
++    f.add(picks);
++    f.add(part);
++    f.add(act);
++    f.add(l.inter);
++    f.add(l.experts);
++    f.add(top_k);
++    f.add(pick_stride);
++    f.add(split);
++    f.add(@backingInt(mode));
++    f.add(param0);
++    f.add(param1);
++    f.add(flags);
++    try launch_.launch(g.finish_fn, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 32 } }, stream, &f);
++}
++
+ /// Launches fused CUDA TFQ5 MoE (`tf_tfq5_moe_gu_swiglu` + `tf_tfq5_moe_down`) with chunked activation scratch.
+ pub fn launchMoe(
+     k: *const base.Kernels,
+@@ -342,7 +440,9 @@ pub fn launchMoeWithScratch(
+     if (rows == 0 or top_k == 0 or l.dims == 0 or l.inter == 0 or (l.dims % 128) != 0 or (l.inter % 128) != 0 or x_stride < l.dims) {
+         return error.InvalidTfq5Geometry;
+     }
+-    const cap_rows = try scratch.rowCapacity(top_k, l.inter);
++    const split = guSplit(l.dims, l.inter, top_k, if (k.gu_split) |g| g.sms else null);
++    var cap_rows = try scratch.rowCapacity(top_k, l.inter);
++    if (split > 1) cap_rows = @min(cap_rows, try k.gu_split.?.rowCapacity(top_k, l.inter, split));
+ 
+     const in_elem: usize = if (in_f32) 4 else 2;
+     const out_elem: usize = if (out_f32) 4 else 2;
+@@ -355,7 +455,9 @@ pub fn launchMoeWithScratch(
+         const p_off = picks + done * @as(usize, pick_stride) * 4;
+         const ey_off = ey + done * @as(usize, out_slot_stride) * l.dims * out_elem;
+         const slots: u32 = @intCast(take * top_k);
+-        {
++        if (split > 1) {
++            try launchGuSplit(k, stream, l, x_off, x_stride, p_off, pick_stride, scratch.ptr, top_k, slots, split, mode, param0, param1, flags);
++        } else {
+             var a: launch_.Args = .{};
+             a.add(l.words);
+             a.add(l.scales);
+@@ -419,3 +521,29 @@ pub fn launchOwnPicks(
+     a.add(count);
+     try launch_.launch(k.moe_own_picks, .{ .grid = .{ .x = (total + 255) / 256 }, .block = .{ .x = 256 } }, stream, &a);
+ }
++
++test "CUDA TFQ5: expert row chunks use actual staging capacity" {
++    var scratch: ActScratch = .{ .ptr = 0, .elements = 4095, .fp32 = false };
++    try std.testing.expectError(error.Tfq5ScratchNotReserved, scratch.rowCapacity(8, 512));
++    scratch.elements = 8191;
++    try std.testing.expectEqual(@as(usize, 1), try scratch.rowCapacity(8, 512));
++    scratch.elements = 8192;
++    try std.testing.expectEqual(@as(usize, 2), try scratch.rowCapacity(8, 512));
++}
++
++test "CUDA TFQ5: MoE gate/up split is off unless asked for, and then comes from the shape and SM count alone" {
++    const env = @import("sys").environment;
++    const name = gu_split_env;
++    try std.testing.expect(!try env.value(bool, name, null, false) and !try env.value(bool, name, "0", false));
++    try std.testing.expect(try env.value(bool, name, "1", false));
++    for ([_][]const u8{ "", "true", "2" }) |v| try std.testing.expectError(error.InvalidEnvironment, env.value(bool, name, v, false));
++    var dims: u32 = 128;
++    while (dims <= 8192) : (dims += 128) for ([_]u32{ 128, 512, 640, 1536 }) |inter| for ([_]u32{ 1, 2, 8, 10 }) |top| {
++        try std.testing.expectEqual(@as(u32, 1), guSplit(dims, inter, top, null));
++        const s = guSplit(dims, inter, top, 48);
++        if (s > 1) try std.testing.expect((dims >> 7) % s == 0 and (dims >> 7) / s <= 8 and (inter >> 7) * top < 48);
++    };
++    try std.testing.expectEqual(@as(u32, 8), guSplit(2048, 512, 8, 48)); // Qwen4-35B-A3B on GB10
++    try std.testing.expectEqual(@as(u32, 1), guSplit(2560, 640, 10, 48)); // Flash Next 3.8: 50 blocks a row
++    try std.testing.expectEqual(@as(u32, 1), guSplit(2048, 512, 8, 32));
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index a495d106e..69763aeee 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -73,6 +73,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_KOLIBRI_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 runs Kolibri-1's one-row decode steps and multi-row decode rounds eager, with the same tokens)" },
+     .{ .name = "TENSORFOLD_KOLIBRI_COUNTERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 counts Kolibri's launches per layer, host side, and runs steps and rounds eager)" },
+     .{ .name = "TF_CUDA_POOL_AFTER_WARMUP", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; size an idle Qwen DFlash2 device pool after warm-up)" },
++    .{ .name = "TF_CUDA_TFQ5_MOE_GU_SPLIT", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 splits CUDA TFQ5 MoE gate/up over its input when one row's grid under-fills the SMs)" },
+     .{ .name = "TF_CUDA_TFQ5_SHAPE_SPLITK", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 picks CUDA TFQ5 decode split-K from the shape alone, so 2-8 row sums match one-row runs)" },
+     .{ .name = "TF_GRAMMAR_HEAD_SUBSET", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (default 0; Metal Bolt grammar head)" },
+     .{ .name = "TF_GRAMMAR_HEAD_SUBSET_MAX", .scope = .nemotron, .kind = .u32, .forms = "maximum legal tokens (default 512; 0 disables the subset)" },
+diff --git a/zig/src/platform/environment_tfq5_valid.zig b/zig/src/platform/environment_tfq5_valid.zig
+new file mode 100644
+index 000000000..045764530
+--- /dev/null
++++ b/zig/src/platform/environment_tfq5_valid.zig
+@@ -0,0 +1,7 @@
++//! Valid parse cases for the CUDA TFQ5 MoE gate/up split setting.
++pub fn cases(comptime Case: type) [2]Case {
++    return .{
++        .{ .name = "TF_CUDA_TFQ5_MOE_GU_SPLIT", .raw = "0", .n = 0 },
++        .{ .name = "TF_CUDA_TFQ5_MOE_GU_SPLIT", .raw = "1", .n = 1 },
++    };
++}
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index f12c88845..3e796d9bd 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -579,7 +579,7 @@ pub const valid = [_]Case{
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "0", .n = 0 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4", .n = 4 },
+     .{ .name = "TF_IMPRINT_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+-} ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case);
++} ++ @import("environment_inkling2_valid.zig").cases(Case) ++ @import("environment_glm_kv_valid.zig").cases(Case) ++ @import("environment_copy_cap_valid.zig").cases(Case) ++ @import("environment_qwen4_exl3_valid.zig").cases(Case) ++ @import("environment_tfq5_valid.zig").cases(Case) ++ @import("environment_switch_valid.zig").cases(Case) ++ @import("environment_lilicorr_valid.zig").cases(Case) ++ @import("environment_xpu_valid.zig").cases(Case);
+ 
+ /// Flash Next defaults by backend and applegpu_gN generation; registered 0/1 values override every case.
+ pub const gx_shared_defaults = [_]struct { backend: []const u8, generation: u32 = 0, enabled: bool }{
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 363336e3b..2dbf24bd0 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -111,7 +111,7 @@ zig/src/cuda/nvfp4.zig	37159c9d6dff13c5b167be1f476a2969c3b33b262ee5bcae864b4e012
+ zig/src/cuda/qlinear.zig	f6cc829ae9ed1944bfd7affd04a895103ff35d7eccd3ba2dacbee61919a36f6a	raw	commits da01294e0, 7f6f940eb, 4cec0eba1, c360607f0, ba1a9a2bb, b631fe069, 0a2a1c681, aca5a88e2, c12503be2, 7b17d0eb7, d7e44b555, 59be20e24, d40bc9e8b, f1f7f9abd, 3915bceaf, e8eabc82c; series patches 14-runtime-foundation.patch, 25-mimo-02.patch; MiMo-only aliases omitted from this candidate; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; #3131
+ zig/src/cuda/qmmf.zig	b3bb38e219b17992b1b10c27392757368e9f18d8597d2d923cd7bc3776b1a7e0	raw	main ec76abd45, c3acc3466, fbf8d960d (BF16 prompt tile, Flash Next only), 6a1feb26e (TF_QMMF_HALF_BELOW refused by name); dependent decode launches: weights load before griddepcontrol.wait (TF_QMMF_WFIRST), Lane.pdl; TF_FLASHNEXT_FUSED_SPLIT (fuse_split_n, default 0: main's kernels); threshold owned by Flash Next's lane, other families keep 0; #4533 optional FP4/FP8/FP8G half tiles, default off; #3131; #5052 factors slice-partial byte sizing into requiredPartBytes without changing its plan; qmmf FP4/MXFP8 prompt tiles, FP4 fused-split/shared-down, shared gate/up matmulMany
+ zig/src/cuda/rank_scatter.zig	303fd707713af732dd1d31c6a940dd4eeed44e9b26fe202919da5925654fc212	raw
+-zig/src/cuda/root.zig	695427633d9555e1c709cec8002a18bb92b22da63670b27fe4a268405af03c35	raw	main 42735f94f0 (#2335: cuda.mla exported), (cuda.affine_experts exported for Hy4-flash); main 42735f94f0 (#2335: cuda.mla exported); #3518 (exports roce_pair_rule; the test block imports roce_layout, roce_pairs and roce_pair_rule); #4493 (opt-in paired prompt experts, 128-row items); #4533 exports qmmf_half; #5051: cuda.topk_rows and cuda.sparse_index exported; slice 1 of #4846: cuda.sparse_attention exported; main 32c4e3d8f (#3368: the fn_int4 image registered, the int4 module exported and its tests listed); #5442: cuda.tfq4 exported; TFQ5+TP: cuda.tfq3_tp and cuda.tfq5 exported; Kolibri 1.1 NVFP4: cuda.nvfp4_round exported; Kolibri 1.1 selection: cuda.sparse_rows exported; #6285: cuda.step_graph exported; #5796: cuda.sparse_pool exported
++zig/src/cuda/root.zig	e1559a3b70b9e88aafcf103bc3aef27408ab597092293ff1c9b16c0749f74c0c	raw	main 42735f94f0 (#2335: cuda.mla exported), (cuda.affine_experts exported for Hy4-flash); main 42735f94f0 (#2335: cuda.mla exported); #3518 (exports roce_pair_rule; the test block imports roce_layout, roce_pairs and roce_pair_rule); #4493 (opt-in paired prompt experts, 128-row items); #4533 exports qmmf_half; #5051: cuda.topk_rows and cuda.sparse_index exported; slice 1 of #4846: cuda.sparse_attention exported; main 32c4e3d8f (#3368: the fn_int4 image registered, the int4 module exported and its tests listed); #5442: cuda.tfq4 exported; TFQ5+TP: cuda.tfq3_tp and cuda.tfq5 exported; Kolibri 1.1 NVFP4: cuda.nvfp4_round exported; Kolibri 1.1 selection: cuda.sparse_rows exported; #6285: cuda.step_graph exported; #5796: cuda.sparse_pool exported; cuda.tfq5.moe_rt's host tests run from the test block
+ zig/src/cuda/route_rows.zig	d3fe1fd59871c1924295667cd5df3d877075c2356ab7e10269259c3b04d57edd	raw	#6278: 99 KiB slice/mid logits, warp top-k, and fused decode kernels
+ zig/src/cuda/sample.zig	a02df025dc63a43897a32b74adb75db6f22f0ef6c9269b0f3c63013146591f04	raw	series patches 02-cuda-rounds.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; main 37b0776ce (#2680: adds ruleFor and rule, which reach the same core rule, byte-equal over a 25,480-setting grid; existing code unchanged), #3124; multi-row top-k merge kernel tf_topk_merge_rows
+ zig/src/cuda/segments.zig	8d029a27a7b2a77916c91c9e650cee07c25aec317efacfdb3f8f8967744899a9	raw
+@@ -193,7 +193,7 @@ zig/src/families/inkling2/metal/backend.zig	c986cb4ad0a4a478f4101fd5e5abec5dda9c
+ zig/src/families/inkling2/metal/forward_final.zig	51f7d543c16cd18133860dc8ac3c1381a90be52605913005d229c2770e64c1fd	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_chunks.zig	da59ade27effe52e739d657e5d41e9a807ed0f7d82c380dc4c22f397eefa5058	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_feed.zig	5f7abd48dc19327805d8ddedd5545202d62fa12f74b77544ecbed21355d21f07	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #6742: whole-pass chunks take the backend's prefill rows (default 256, as main)
+-zig/src/platform/environment.zig	1ddf33f7bf8e00aa8cb684ec6061ba586ff789464fe838b4b980958f8f1536e5	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default)
++zig/src/platform/environment.zig	3fb171c6dc00caeafd4000e414fd805670c6c60386d9f493fbd4db6db95802ae	raw	#6193: TENSORFOLD_LEARN_RECLAIM_OTHERS registered (opt-in sibling reclaim, off by default); #6396: TF_QWEN4_PROFILE registered (diagnostic, off by default); #5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #5706: TENSORFOLD_KOLIBRI_COUNTERS registered (opt-in launch counters, off by default); #6260 (#5588): TF_IMPRINT_MIN_TOKENS, TF_IMPRINT_MIN_NEW_TOKENS and TF_IMPRINT_MIN_TURNS rows (unset: 0, off); XPU_HOST_CACHE registered (opt-in host-RAM prompt cache, off by default); TF_CUDA_TFQ5_MOE_GU_SPLIT registered (opt-in TFQ5 MoE gate/up split, off by default)
+ zig/kernels/metal/inkling2/loop.metal	75b113c9e0668d52d53b2c1a675b90c527453317ff658c1f5d80599170ab8339	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/kernels/metal/inkling2/visit_dense.metal	0d153b525bd731fe39ae639f40e0e446f39e1aa54a80cdee18fec3120da20554	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/families/inkling2/metal/dense.zig	36b46b5dcbea241a315e51e0764197c48a42d08158bf7c683dab950370370aba	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+@@ -202,5 +202,5 @@ zig/src/families/inkling2/metal/loop.zig	f6ec4421425d67078b488e16f97a7849e7833ac
+ zig/src/families/inkling2/metal/model.zig	d74a9582971e12e7fc5374e9a8c9bf2395e8031f8bc720669a747598dc0817d3	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #5656 fix: default off: TF_INKLING2_FEWER_LAUNCHES=1 opts in until device byte equality with main
+ zig/src/families/inkling2/metal/synthetic_model.zig	96ec617075bb3e1518a61231047d6c1b7b27b9241e575d0c140e76b6b8cae49f	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/platform/environment_test.zig	9ebdd7b191be8a76fef356234cbe16b61f09001f308a5558d5546cf51598995f	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #4749: TF_INKLING2_UNIT_SUMS strict env flag coverage
+-zig/src/platform/environment_valid_cases.zig	fde2826635da7c90c1553a3077f55505331bdba78f86164db4cee493ce150603	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
++zig/src/platform/environment_valid_cases.zig	cf521406720973e88f6e2cbe199e471c9ac522c02e6f8273e94ea7be6076c996	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/families/inkling2/metal/dense_plan.zig	b83db90aa467bdf69d63f0fb7c7eaf148aa0a226dee8314a1126e89359209431	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+-- 
+2.53.0
+

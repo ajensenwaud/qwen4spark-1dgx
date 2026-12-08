@@ -1,0 +1,99 @@
+From d0ce984afd4bcf01d19bc3c9e37181381b9f7aa4 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:56:38 +1100
+Subject: [PATCH 11/25] qwen_vl: read the video processor's own pixel bounds
+
+Qwen4's video_preprocessor_config.json caps a clip at 25,165,824 pixels
+where the image processor caps a picture at 16,777,216. Frames used the
+image bound, so long clips came out smaller than transformers makes them.
+---
+ zig/src/core/qwen_vl/config.zig | 30 ++++++++++++++++++++++++++++++
+ zig/src/core/qwen_vl/video.zig  |  4 ++--
+ zig/src/vision/qwen_cuda.zig    |  4 +++-
+ 3 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/core/qwen_vl/config.zig b/zig/src/core/qwen_vl/config.zig
+index 10028a64f..de6aadc57 100644
+--- a/zig/src/core/qwen_vl/config.zig
++++ b/zig/src/core/qwen_vl/config.zig
+@@ -19,6 +19,9 @@ pub const Config = struct {
+     video_token: ?u32 = null, // the template's video placeholder; null: the checkpoint reads no video
+     min_pixels: u64,
+     max_pixels: u64,
++    /// The video processor's own pixel bounds (video_preprocessor_config.json); null: the image processor's.
++    video_min_pixels: ?u64 = null,
++    video_max_pixels: ?u64 = null,
+     rescale: f64,
+     mean: [3]f32,
+     std: [3]f32,
+@@ -110,6 +113,20 @@ pub const Config = struct {
+         return c;
+     }
+ 
++    /// video_preprocessor_config.json's pixel bounds over the image processor's, for video frames alone.
++    pub fn videoProcessor(c: *Config, arena: std.mem.Allocator, text: []const u8) Error!void {
++        const p = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.VisionConfig;
++        if (p != .object) return error.VisionConfig;
++        inline for (.{ .{ "patch_size", c.patch }, .{ "temporal_patch_size", c.temporal }, .{ "merge_size", c.merge } }) |kv| {
++            if (p.object.get(kv[0])) |v| if (try positive(v) != kv[1]) return error.VisionConfig;
++        }
++        if (p.object.get("size")) |size| if (size == .object) {
++            if (size.object.get("shortest_edge")) |v| c.video_min_pixels = try positive(v);
++            if (size.object.get("longest_edge")) |v| c.video_max_pixels = try positive(v);
++        };
++        if ((c.video_min_pixels orelse c.min_pixels) > (c.video_max_pixels orelse c.max_pixels)) return error.VisionConfig;
++    }
++
+     /// One processor object's fields over the defaults; its patch geometry must be the tower's.
+     fn processor(c: *Config, o: std.json.ObjectMap) Error!void {
+         inline for (.{ .{ "patch_size", c.patch }, .{ "temporal_patch_size", c.temporal }, .{ "merge_size", c.merge } }) |kv| {
+@@ -222,3 +239,16 @@ test "DeepStack taps: the opt-in reads Qwen3-VL's [8, 16, 24], parse still refus
+     const four = try std.mem.replaceOwned(u8, a, sample_config, "[]", "[0, 1, 2, 26]");
+     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 26 }, (try Config.parseDeepStack(a, four, null, null)).?.taps());
+ }
++
++test "the video processor's own pixel bounds apply to video alone" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var c = (try Config.parse(a, sample_config, null, null)).?;
++    const image_max = c.max_pixels;
++    try c.videoProcessor(a, "{\"size\": {\"longest_edge\": 25165824, \"shortest_edge\": 4096}, \"patch_size\": 16}");
++    try std.testing.expectEqual(@as(?u64, 25165824), c.video_max_pixels);
++    try std.testing.expectEqual(@as(?u64, 4096), c.video_min_pixels);
++    try std.testing.expectEqual(image_max, c.max_pixels);
++    try std.testing.expectError(error.VisionConfig, c.videoProcessor(a, "{\"patch_size\": 14}"));
++}
+diff --git a/zig/src/core/qwen_vl/video.zig b/zig/src/core/qwen_vl/video.zig
+index be7a538a9..2ae8b1ecf 100644
+--- a/zig/src/core/qwen_vl/video.zig
++++ b/zig/src/core/qwen_vl/video.zig
+@@ -116,8 +116,8 @@ pub fn plan(a: std.mem.Allocator, s: Source, c: Config, max_tokens: u32, most: u
+     const indices = try sample(a, s, most);
+     // a pair's token is `temporal` frames of factor x factor pixels: the budget caps the clip's pixels
+     const per_token: u64 = @as(u64, c.temporal) * c.factor() * c.factor();
+-    const top = @min(c.max_pixels, @as(u64, max_tokens) * per_token);
+-    const size = try smartResize(indices.len, s.height, s.width, c.factor(), c.temporal, @min(c.min_pixels, top), top);
++    const top = @min(c.video_max_pixels orelse c.max_pixels, @as(u64, max_tokens) * per_token);
++    const size = try smartResize(indices.len, s.height, s.width, c.factor(), c.temporal, @min(c.video_min_pixels orelse c.min_pixels, top), top);
+     var distinct: std.ArrayList(u32) = .empty;
+     for (indices) |i| if (distinct.items.len == 0 or distinct.items[distinct.items.len - 1] != i) try distinct.append(a, i);
+     const times = try a.alloc(f64, (indices.len + 1) / 2);
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index f78c17760..d99f676bd 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -105,7 +105,9 @@ pub const Settings = struct {
+         const proc = try readFile(a, io, dir, "processor_config.json");
+         const parsed = vl.Config.parse(a, config, pre, proc) catch |e|
+             return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
+-        const processor = parsed orelse return null;
++        var processor = parsed orelse return null;
++        if (try readFile(a, io, dir, "video_preprocessor_config.json")) |text| processor.videoProcessor(a, text) catch |e|
++            return if (e == error.OutOfMemory) e else error.UnsupportedQwenVision;
+         return .{ .tower = try Config.of(gpa, processor, config), .processor = processor };
+     }
+ 
+-- 
+2.53.0
+

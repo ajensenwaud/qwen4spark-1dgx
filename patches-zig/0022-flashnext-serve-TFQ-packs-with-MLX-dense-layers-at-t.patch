@@ -1,0 +1,131 @@
+From 32ee647a8a06f831669fdbf41c26713b8bd07452 Mon Sep 17 00:00:00 2001
+From: Anders Jensen-Waud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:59:18 +1100
+Subject: [PATCH 22/25] flashnext: serve TFQ packs with MLX dense layers at the
+ qwen4_moe shape
+
+Main's Qwen4 CUDA engine claims every TFQ5 qwen4_moe pack and then
+refuses one whose dense layers MLX quantised. On a -Dflashnext-qwen4-moe
+build such packs now go to Flash Next, which reads both formats; other
+builds route exactly as before.
+---
+ .../families/flashnext/cuda_lanes_load.zig    |  5 ++--
+ zig/src/families/flashnext/cuda_shape.zig     |  8 +++----
+ zig/src/families/qwen4/moe_quant.zig          | 23 +++++++++++++++++++
+ zig/src/native/cuda_open.zig                  |  5 +++-
+ zig/tests/fixtures/gradient-serving.tsv       |  2 +-
+ 5 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index fc3d64290..28e0b64a6 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -30,8 +30,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             _ = try @import("cuda_modelopt_threads.zig").NS(S).configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
+             const checked = try config.read(gpa, io, dir);
+             const mode = checked.mode;
+-            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(mode == .modelopt, o.tp, o.slide, captured != null)) {
+-                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 on one GPU with our own glue", .{});
++            const served = mode == .modelopt or mode == .tfq3;
++            if (flashnext_geom.isQwen4Moe(S) and !flashnext_geom.qwen4MoeServes(served, o.tp, o.slide, captured != null)) {
++                std.log.warn("flashnext: the qwen4_moe shape serves ModelOpt NVFP4 or TFQ on one GPU with our own glue", .{});
+                 return error.FlashNextQwen4MoeScope;
+             }
+             if (captured != null and !@import("cuda_widths.zig").NS(S).capturedServes(checked.widths)) {
+diff --git a/zig/src/families/flashnext/cuda_shape.zig b/zig/src/families/flashnext/cuda_shape.zig
+index 77e88c3d8..85289e6a0 100644
+--- a/zig/src/families/flashnext/cuda_shape.zig
++++ b/zig/src/families/flashnext/cuda_shape.zig
+@@ -222,9 +222,9 @@ pub fn isQwen4Moe(s: Shape) bool {
+     return s.experts == qwen4_moe.experts and s.dims == qwen4_moe.dims;
+ }
+ 
+-/// What the qwen4_moe shape serves: ModelOpt NVFP4 on one GPU with our own glue, text, images and video.
+-pub fn qwen4MoeServes(modelopt: bool, tp: usize, slide: bool, captured: bool) bool {
+-    return modelopt and tp == 1 and !slide and !captured;
++/// What the qwen4_moe shape serves: NVFP4 or TFQ checkpoints on one GPU with our own glue; text, images and video.
++pub fn qwen4MoeServes(format: bool, tp: usize, slide: bool, captured: bool) bool {
++    return format and tp == 1 and !slide and !captured;
+ }
+ 
+ comptime {
+@@ -271,7 +271,7 @@ test "hasFp8Export is true only for qwen4_moe" {
+     try std.testing.expect(isQwen4Moe(qwen4_moe));
+ }
+ 
+-test "qwen4MoeServes admits ModelOpt NVFP4 on one GPU, images included, and nothing else" {
++test "qwen4MoeServes admits ModelOpt NVFP4 or TFQ on one GPU, images included, and nothing else" {
+     try std.testing.expect(qwen4MoeServes(true, 1, false, false));
+     try std.testing.expect(!qwen4MoeServes(false, 1, false, false));
+     try std.testing.expect(!qwen4MoeServes(true, 2, false, false));
+diff --git a/zig/src/families/qwen4/moe_quant.zig b/zig/src/families/qwen4/moe_quant.zig
+index a69503f9e..1ff1b8a98 100644
+--- a/zig/src/families/qwen4/moe_quant.zig
++++ b/zig/src/families/qwen4/moe_quant.zig
+@@ -47,6 +47,23 @@ pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u
+     return t == .string and std.mem.eql(u8, t.string, "qwen4_moe") and h == .integer and h.integer == 2048;
+ }
+ 
++/// MLX quantises the dense layers (no `quant_method`): this engine refuses that, the Flash Next 35B build serves it.
++pub fn mlxDense(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
++    defer a.free(path);
++    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;
++    defer a.free(text);
++    return mlxDenseText(a, text);
++}
++
++fn mlxDenseText(a: std.mem.Allocator, text: []const u8) bool {
++    var doc = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return false;
++    defer doc.deinit();
++    if (doc.value != .object) return false;
++    const q = doc.value.object.get("quantization_config") orelse return false;
++    return q == .object and q.object.get("quant_method") == null;
++}
++
+ /// Bound persistent allocations by the stored shards plus per-expert launch metadata.
+ pub fn bytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: anytype, p: *cfg.Problem) !usize {
+     if (c.experts == 0) return 0;
+@@ -88,3 +105,9 @@ test "Qwen4 missing packed files retain their name and distinguish shards from t
+     try std.testing.expectEqual(error.InvalidTfq5Geometry, fileError(&p, "moe_L07.tffp5", error.InvalidTfq5Geometry));
+     try std.testing.expectEqualStrings("moe_L07.tffp5: InvalidTfq5Geometry", p.name());
+ }
++test "Qwen4 TFQ5 packs with MLX-quantised dense layers are told apart from ModelOpt and bf16 ones" {
++    const a = std.testing.allocator;
++    try std.testing.expect(mlxDenseText(a, "{\"quantization_config\":{\"group_size\":32,\"bits\":4,\"mode\":\"affine\"}}"));
++    try std.testing.expect(!mlxDenseText(a, "{\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}"));
++    try std.testing.expect(!mlxDenseText(a, "{\"model_type\":\"qwen4_moe\"}"));
++}
+diff --git a/zig/src/native/cuda_open.zig b/zig/src/native/cuda_open.zig
+index 80b43a615..7a585b59f 100644
+--- a/zig/src/native/cuda_open.zig
++++ b/zig/src/native/cuda_open.zig
+@@ -13,8 +13,11 @@ pub fn special(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *
+     if (std.mem.eql(u8, o.model_type, "zonos3")) return .{ .opened = try @import("zonos_open.zig").open(a, gpa, io, o, problem) };
+     const qwen4 = @import("qwen4").family;
+     const tfp6 = std.mem.eql(u8, o.model_type, "qwen4_exp") and qwen4.cuda_tfq6_pack.marked(io, o.dir);
++    const tfq5 = qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type);
++    // a TFQ5 pack with MLX dense layers goes to Flash Next on a -Dflashnext-qwen4-moe build, which reads both
++    const flashnext = tfq5 and @import("cuda").kernels.flashnext_qwen4_moe and qwen4.moe_quant.mlxDense(gpa, io, o.dir);
+     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or
+-        tfp6 or qwen4.exl3_checkpoint.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type) or qwen4.exlr8_release.matches(io, o.dir, o.model_type))
++        tfp6 or qwen4.exl3_checkpoint.matches(gpa, io, o.dir, o.model_type) or (tfq5 and !flashnext) or qwen4.exlr8_release.matches(io, o.dir, o.model_type))
+         return .{ .opened = try @import("qwen4_cuda.zig").open(a, gpa, io, o, problem) };
+     const lfm2 = @import("lfm2.zig");
+     if (!std.mem.eql(u8, o.model_type, lfm2.family.model_type)) return .not_mine;
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 2ab54e0b5..363336e3b 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -137,7 +137,7 @@ zig/src/families/flashnext/cuda_images.zig	e92b4deb53e9ae9e586f3c684438be3feec13
+ zig/src/families/flashnext/cuda_images_test.zig	b28c1322854e6cb532a0233f22ac2fd457856b0bf8c7b2e0de607cb77ba7598e	raw	#3164 (resumed image rows tested); #2763: carve disabled in the existing image host rig
+ zig/src/families/flashnext/cuda_lanes.zig	1dc91b0f5dd6374a31d79ddb7892e80eb9f425f2e9f546d7ff5680bd54b48ab7	raw	main 4f6017ced (marks inside the pass), fbca90714 (shared solo-chunk rule, #2391), 80e0fd72c (#2753: non-finite draft rows refused by name; finite rows unchanged), dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #1953: the ladder's values through snap_intermediate, #3308 (loader host test updates the named startup-refusal expectations; no runtime edit to this pinned file); #3135 (kept_disk renamed kept_view for the shared kept image; no served change), this change (the page pool opens with the load's device and io, for its arena mapped as pages are used; a new paged stream's first prompt step waits while the arena's thread maps its pieces; paging off: unchanged), #2917: one launch description and rank flags change this source; #3164 (resumed image rows passed to the tower), #3219, #2919 (the resolved rank and world reach visionBytes); #2763: the loaded result reports first-window carved bytes; #3617 (proven message starts keep exact states by default; replies unchanged); #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	872c447f9dd2f0d0f61d55e9d9bb896e3fbaadc7279bf32cc9ef152fea45179a	raw	this branch: the admission test's capacity expects the load's window buffers (mtp.bufferRows()); #2763: carve disabled in the admission Rig
+-zig/src/families/flashnext/cuda_lanes_load.zig	a7b4445a2d3e3f2a57ded24581811043a9461acd0cc83f49e9d72cc0fc173e39	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged)
++zig/src/families/flashnext/cuda_lanes_load.zig	761be8b30daedd8b4117af2590dc58a7f8b62075be780b699f5afde0102779b2	raw	main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3456: a checkpoint's vision tower loads only with --vision, images without it are refused by the shared gate; text replies are unchanged; #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); #3368 (a captured kernel set with another shape refused by name; default-shape replies unchanged); main dfd9ac5ef4 (#2585: TF_FLASHNEXT_* read through platform/environment.zig, malformed text refused at startup; valid values keep their meaning), #3467: after load a shard drops its page cache except the n-gram ranges, and the sweep reaches nested shards; tensors and replies are unchanged, this change (the load's device and io handed to the page pool's arena; paging off: unchanged); #3368 (a captured kernel set with another shape refused by name; the head load takes the engine's widths; default-shape replies unchanged); #4538 (draft KV cache bytes and dtype reported after the real load; scheduling unchanged); TFQ TP: admit mode == .tfq3 at --tp 2 alongside .modelopt; #2763: carveout opens before weights and the first window counts carved planes; #6582: LoopCD --loop-cd-omega/--loop-cd-ref pass through Options (omega 0 unchanged); qwen4_moe: TFQ packs with MLX dense layers admitted beside ModelOpt NVFP4
+ zig/src/families/flashnext/cuda_lanes_restore_test.zig	a0519ff41fcff0c7381c8accaf4d12ccbc92d1b111dcb4aa26779c7904434746	raw	#2974: stage plain round inputs before capture/replay and release its executable before communicator abort; #2763: carve disabled in the restore host rig
+ zig/src/families/flashnext/cuda_launch.zig	bdf3be7c4771b520c216484627eba06d855737f6ecc79b8dd92526db61304b74	raw	exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; #3368 (topkMany takes the slot count, a captured set serves the default shape only; default-shape replies unchanged); exports cuda_moe_exchange.zig for its device test; no served change; #2837 (Flash Next TP=2 graph replay); #3413 exports cuda_tiles.zig and readout_fused.zig for their tests; D1040 (opt-in TF_FLASHNEXT_GRAPH_TAIL); #2763: opt-in contiguous cache planes and host ownership regressions
+ zig/src/families/flashnext/cuda_media.zig	e1001f633e0437b8acdb09c36b7ff8c13770630aa7777de04856c15f56d5dfda	raw
+-- 
+2.53.0
+
